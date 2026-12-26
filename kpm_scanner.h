@@ -140,18 +140,6 @@ struct kpm_offsets {
     u32 urb_context;
     u32 urb_complete;
     u32 urb_iso_frame_desc;
-
-    /* Optional xHCI multi-segment Event Ring expansion (fail-open to 15 ms BEI if 0) */
-    u32 xhci_erst_mode;        /* 0 = off, 1 = 5.10..6.4 (mem_init+ring_alloc+deq), 2 = 6.5+ (alloc_intr) */
-    u32 xhci_hcs_params2;
-    u32 xhci_ir_set;
-    u32 xhci_event_ring;
-    u32 xhci_erst_num_entries;
-    u32 xhci_erst_dma_addr;
-    u32 xring_dequeue;
-    u32 xring_deq_seg;
-    u32 xring_num_segs;
-    u32 xseg_dma;
 };
 
 struct kpm_scan_inputs {
@@ -171,13 +159,6 @@ struct kpm_scan_inputs {
     const u32 *retire_playback_urb;
     const u32 *snd_usb_endpoint_set_params;
     const u32 *snd_complete_urb;
-
-    /* Optional xHCI Event Ring expansion symbols */
-    const u32 *xhci_mem_init;
-    const u32 *xhci_mem_cleanup;
-    const u32 *xhci_ring_alloc;
-    const u32 *xhci_update_erst_dequeue;
-    const u32 *xhci_alloc_interrupter;
 };
 
 /* AArch64 instruction field extractors */
@@ -380,7 +361,6 @@ static void kpm_offsets_reset(struct kpm_offsets *o)
     o->urb_context = 0xa8;
     o->urb_complete = 0xb0;
     o->urb_iso_frame_desc = 0xd8;
-    o->xhci_erst_mode = 0;
 }
 
 /*
@@ -1148,300 +1128,6 @@ static bool kpm_scan_usb_audio(const struct kpm_scan_inputs *in, struct kpm_offs
     return true;
 }
 
-/*
- * Step 3 (Optional, fail-open to 15 ms BEI if absent):
- * Scan xHCI Event Ring functions to unlock 8-segment (2048-event) ERST expansion:
- *   - Mode 2 (Linux 6.5+: 6.6 / 6.12+): xhci_alloc_interrupter + xhci_mem_cleanup
- *   - Mode 1 (Linux 5.10..6.4: 5.10 / 6.1): xhci_ring_alloc + xhci_update_erst_dequeue
- *                                           + xhci_mem_cleanup + xhci_mem_init
- */
-static void kpm_scan_xhci(const struct kpm_scan_inputs *in, struct kpm_offsets *o)
-{
-    o->xhci_erst_mode = 0U;
-    if (!in->xhci_mem_cleanup)
-        return;
-
-    u32 rt, rn, rd, rm, off;
-
-    /* First verify *(void **)(*(void **)xhci + ubus_sysdev) in xhci_mem_cleanup(x0=xhci) */
-    u32 xhci_mask = (1U << 0);
-    u32 hcd_mask = 0U;
-    bool hcd_sysdev_ok = false;
-    for (int i = 0; i < 24; i++) {
-        u32 insn = in->xhci_mem_cleanup[i];
-        if (a64_is_mov_reg(insn, &rd, &rm)) {
-            if (xhci_mask & (1U << rm))
-                xhci_mask |= (1U << rd);
-            else
-                xhci_mask &= ~(1U << rd);
-            if (hcd_mask & (1U << rm))
-                hcd_mask |= (1U << rd);
-            else
-                hcd_mask &= ~(1U << rd);
-            continue;
-        }
-        if (a64_is_ldr64_post(insn, &rt, &rn) && (xhci_mask & (1U << rn))) {
-            xhci_mask &= ~(1U << rn);
-            hcd_mask |= (1U << rt);
-            continue;
-        }
-        if (a64_is_ldr64_uimm(insn, &rt, &rn, &off)) {
-            if ((xhci_mask & (1U << rn)) && off == 0U) {
-                hcd_mask |= (1U << rt);
-                continue;
-            }
-            if ((hcd_mask & (1U << rn)) && off == o->ubus_sysdev) {
-                hcd_sysdev_ok = true;
-                break;
-            }
-        }
-    }
-    if (!hcd_sysdev_ok)
-        return;
-
-    /* Mode 2: Linux 6.5+ (6.6 / 6.12+) with native multi-segment xhci_alloc_interrupter */
-    if (in->xhci_alloc_interrupter != NULL) {
-        xhci_mask = (1U << 0);
-        u32 hcs2_off = KPM_OFF_INVALID;
-        u32 ring_segs_off = KPM_OFF_INVALID;
-        u32 ir_ents_off = KPM_OFF_INVALID;
-        u32 seg_dma_off = KPM_OFF_INVALID;
-        int ring_bl_idx = -1;
-
-        for (int i = 0; i < 96; i++) {
-            u32 insn = in->xhci_alloc_interrupter[i];
-            if (a64_is_mov_reg(insn, &rd, &rm)) {
-                if (xhci_mask & (1U << rm))
-                    xhci_mask |= (1U << rd);
-                else if ((insn & 0x80000000U) != 0U)
-                    xhci_mask &= ~(1U << rd);
-                continue;
-            }
-            /* UBFX Wd, Wn, #4, #4 -> HCS_ERST_MAX(xhci->hcs_params2) */
-            if ((insn & 0xfffffc00U) == 0x53041c00U && hcs2_off == KPM_OFF_INVALID) {
-                u32 src_reg = (insn >> 5) & 31U;
-                for (int m = i - 1; m >= 0 && m >= i - 10; m--) {
-                    u32 lrt, lrn, loff;
-                    if (a64_is_ldr32_uimm(in->xhci_alloc_interrupter[m], &lrt, &lrn, &loff) &&
-                        lrt == src_reg && (xhci_mask & (1U << lrn)) &&
-                        loff >= 0x20U && loff <= 0x60U) {
-                        hcs2_off = loff;
-                        break;
-                    }
-                }
-            }
-            /* Detect bl xhci_ring_alloc preceded by mov w2/w3, #6 (TYPE_EVENT) */
-            u64 mval;
-            if (ring_bl_idx < 0 && a64_is_movz(insn, &rd, &mval) && mval == 6ULL &&
-                (rd == 2U || rd == 3U)) {
-                for (int k = i + 1; k <= i + 6 && k < 96; k++) {
-                    if ((in->xhci_alloc_interrupter[k] & 0xfc000000U) == 0x94000000U) {
-                        ring_bl_idx = k;
-                        break;
-                    }
-                }
-            }
-            if ((insn & 0xfc000000U) == 0x94000000U) {
-                /* Caller-saved x0..x17 clobbered across call */
-                xhci_mask &= ~0x0003ffffU;
-            }
-            if (a64_is_ret(insn))
-                break;
-        }
-
-        if (hcs2_off != KPM_OFF_INVALID && ring_bl_idx > 0) {
-            u32 ir_reg = KPM_OFF_INVALID;
-            for (int i = ring_bl_idx + 1; i < ring_bl_idx + 36 && i < 110; i++) {
-                u32 insn = in->xhci_alloc_interrupter[i];
-                if (ir_reg == KPM_OFF_INVALID &&
-                    a64_is_str64_uimm(insn, &rt, &rn, &off) && rt == 0U && off == 0U) {
-                    ir_reg = rn;
-                    continue;
-                }
-                if (ring_segs_off == KPM_OFF_INVALID &&
-                    a64_is_ldr32_uimm(insn, &rt, &rn, &off) &&
-                    off >= 0x40U && off <= 0x60U) {
-                    ring_segs_off = off;
-                    continue;
-                }
-                if (ir_reg != KPM_OFF_INVALID &&
-                    a64_is_str32_uimm(insn, &rt, &rn, &off) &&
-                    rn == ir_reg && off == 0x10U) {
-                    ir_ents_off = off;
-                    continue;
-                }
-                if (ir_ents_off != KPM_OFF_INVALID &&
-                    a64_is_ldr64_uimm(insn, &rt, &rn, &off) &&
-                    rn != ir_reg && (off == 0x10U || off == 0x18U)) {
-                    seg_dma_off = off;
-                    break;
-                }
-            }
-        }
-
-        if (hcs2_off != KPM_OFF_INVALID && ring_segs_off != KPM_OFF_INVALID &&
-            ir_ents_off == 0x10U && seg_dma_off != KPM_OFF_INVALID) {
-            o->xhci_hcs_params2 = hcs2_off;
-            o->xring_num_segs = ring_segs_off;
-            o->xhci_erst_num_entries = ir_ents_off;
-            o->xseg_dma = seg_dma_off;
-            o->xhci_erst_mode = 2U;
-        }
-        return;
-    }
-
-    /* Mode 1: Linux 5.10..6.4 (5.10 / 6.1) */
-    if (!in->xhci_mem_init || !in->xhci_ring_alloc || !in->xhci_update_erst_dequeue)
-        return;
-
-    /* 3a. xhci_ring_alloc(x0=xhci, w1=num_segs, ...): decode xring_num_segs */
-    u32 segs_mask = (1U << 1);
-    u32 ring_mask = 0U;
-    bool seen_alloc_bl = false;
-    u32 ring_segs_off = KPM_OFF_INVALID;
-    for (int i = 0; i < 48; i++) {
-        u32 insn = in->xhci_ring_alloc[i];
-        if (!seen_alloc_bl && (insn & 0xfc000000U) == 0x94000000U) {
-            seen_alloc_bl = true;
-            segs_mask &= ~0x0003ffffU;
-            ring_mask = (1U << 0);
-            continue;
-        }
-        if (a64_is_mov_reg(insn, &rd, &rm)) {
-            if (segs_mask & (1U << rm))
-                segs_mask |= (1U << rd);
-            else
-                segs_mask &= ~(1U << rd);
-            if (ring_mask & (1U << rm))
-                ring_mask |= (1U << rd);
-            else
-                ring_mask &= ~(1U << rd);
-            continue;
-        }
-        if (seen_alloc_bl && a64_is_str32_uimm(insn, &rt, &rn, &off) &&
-            (segs_mask & (1U << rt)) && (ring_mask & (1U << rn)) &&
-            off >= 0x40U && off <= 0x60U) {
-            ring_segs_off = off;
-            break;
-        }
-    }
-    if (ring_segs_off == KPM_OFF_INVALID)
-        return;
-
-    /* 3b. xhci_update_erst_dequeue(x0=xhci, x1=event_ring_deq) */
-    enum { X_NONE = 0, X_HCD, X_IR, X_ERING, X_SEG };
-    u8 xtag[32];
-    for (int i = 0; i < 32; i++)
-        xtag[i] = X_NONE;
-    xtag[0] = X_HCD;
-
-    u32 ir_set_off = KPM_OFF_INVALID;
-    u32 evt_ring_off = KPM_OFF_INVALID;
-    u32 deq_off = KPM_OFF_INVALID;
-    u32 deq_seg_off = KPM_OFF_INVALID;
-    u32 seg_dma_off = KPM_OFF_INVALID;
-    bool ir_deq_add_ok = false;
-    bool seg_trbs_ok = false;
-
-    for (int i = 0; i < 64; i++) {
-        u32 insn = in->xhci_update_erst_dequeue[i];
-        if (a64_is_mov_reg(insn, &rd, &rm)) {
-            if ((insn & 0x80000000U) != 0U)
-                xtag[rd] = xtag[rm];
-            else
-                xtag[rd] = X_NONE;
-            continue;
-        }
-        if (a64_is_add64_imm(insn, &rd, &rn, &off)) {
-            if (xtag[rn] == X_IR && off == 0x18U)
-                ir_deq_add_ok = true;
-            if (rd != rn || off != 0U)
-                xtag[rd] = X_NONE;
-            continue;
-        }
-        if (a64_is_ldr64_uimm(insn, &rt, &rn, &off)) {
-            u8 base_t = xtag[rn];
-            xtag[rt] = X_NONE;
-            if (base_t == X_HCD) {
-                if (ir_set_off == KPM_OFF_INVALID && off >= 0x20U && off <= 0x50U) {
-                    ir_set_off = off;
-                    xtag[rt] = X_IR;
-                } else if (evt_ring_off == KPM_OFF_INVALID && off >= 0x100U && off <= 0x280U) {
-                    evt_ring_off = off;
-                    xtag[rt] = X_ERING;
-                }
-            } else if (base_t == X_ERING) {
-                if (off == 0x20U) {
-                    deq_off = off;
-                } else if (off == 0x28U) {
-                    deq_seg_off = off;
-                    xtag[rt] = X_SEG;
-                }
-            } else if (base_t == X_SEG) {
-                if (off == 0U)
-                    seg_trbs_ok = true;
-                else if (off == 0x10U || off == 0x18U)
-                    seg_dma_off = off;
-            }
-            continue;
-        }
-        if ((insn & 0xfc000000U) == 0x94000000U) {
-            for (int r = 0; r < 18; r++)
-                xtag[r] = X_NONE;
-        }
-        if (a64_is_ret(insn))
-            break;
-    }
-
-    if (ir_set_off == KPM_OFF_INVALID || !ir_deq_add_ok ||
-        evt_ring_off == KPM_OFF_INVALID || deq_off != 0x20U ||
-        deq_seg_off != 0x28U || !seg_trbs_ok || seg_dma_off == KPM_OFF_INVALID)
-        return;
-
-    /* 3c. Cross-check erst.{entries,num_entries,erst_dma_addr} in xhci_mem_cleanup */
-    bool cl_entries_ok = false, cl_num_ok = false, cl_dma_ok = false, cl_ring_ok = false;
-    for (int i = 0; i < 48; i++) {
-        u32 insn = in->xhci_mem_cleanup[i];
-        if (a64_is_ldr64_uimm(insn, &rt, &rn, &off)) {
-            if (off == evt_ring_off)
-                cl_ring_ok = true;
-            else if (off == evt_ring_off + 0x08U)
-                cl_entries_ok = true;
-            else if (off == evt_ring_off + 0x18U)
-                cl_dma_ok = true;
-        }
-        if (a64_is_ldr32_uimm(insn, &rt, &rn, &off) && off == evt_ring_off + 0x10U)
-            cl_num_ok = true;
-    }
-    if (!cl_entries_ok || !cl_num_ok || !cl_dma_ok || !cl_ring_ok)
-        return;
-
-    /* 3d. Cross-check event_ring store & xring_num_segs load in xhci_mem_init */
-    bool mi_ring_ok = false, mi_segs_ok = false;
-    for (int i = 0; i < 480; i++) {
-        u32 insn = in->xhci_mem_init[i];
-        if (a64_is_str64_uimm(insn, &rt, &rn, &off) && rt == 0U && off == evt_ring_off)
-            mi_ring_ok = true;
-        if (mi_ring_ok && a64_is_ldr32_uimm(insn, &rt, &rn, &off) && off == ring_segs_off) {
-            mi_segs_ok = true;
-            break;
-        }
-    }
-    if (!mi_ring_ok || !mi_segs_ok)
-        return;
-
-    o->xhci_ir_set = ir_set_off;
-    o->xhci_hcs_params2 = ir_set_off + 0x0cU;
-    o->xhci_event_ring = evt_ring_off;
-    o->xhci_erst_num_entries = evt_ring_off + 0x10U;
-    o->xhci_erst_dma_addr = evt_ring_off + 0x18U;
-    o->xring_dequeue = deq_off;
-    o->xring_deq_seg = deq_seg_off;
-    o->xring_num_segs = ring_segs_off;
-    o->xseg_dma = seg_dma_off;
-    o->xhci_erst_mode = 1U;
-}
-
 static inline bool kpm_scan_all_offsets(const struct kpm_scan_inputs *in,
                                         struct kpm_offsets *out,
                                         int *err_step)
@@ -1473,7 +1159,6 @@ static inline bool kpm_scan_all_offsets(const struct kpm_scan_inputs *in,
             *err_step = step;
         return false;
     }
-    kpm_scan_xhci(in, out);
     if (err_step)
         *err_step = 0;
     return true;

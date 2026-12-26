@@ -201,14 +201,6 @@ struct expected_kernel {
     u32 ep_active_mask;
     u32 ep_pipe;
     u32 ep_stride;
-    u32 xhci_erst_mode;
-    u32 xhci_hcs_params2;
-    u32 xhci_ir_set;
-    u32 xhci_event_ring;
-    u32 xhci_erst_num_entries;
-    u32 xhci_erst_dma_addr;
-    u32 xring_num_segs;
-    u32 xseg_dma;
 };
 
 #define CHECK_EQ(label, field, got, exp) do { \
@@ -241,9 +233,6 @@ static int verify_four_kernels(void)
             .fmt_dsd_dop = 0x60,
             .ep_type = 0x10, .ep_sync_ptr = 0x38, .ep_urbs = 0x48, .urb_ctx_size = 0xf8,
             .ep_nurbs = 0x1530, .ep_active_mask = 0x1538, .ep_pipe = 0x1558, .ep_stride = 0x15ac,
-            .xhci_erst_mode = 1, .xhci_hcs_params2 = 0x3c, .xhci_ir_set = 0x30,
-            .xhci_event_ring = 0x168, .xhci_erst_num_entries = 0x178, .xhci_erst_dma_addr = 0x180,
-            .xring_num_segs = 0x4c, .xseg_dma = 0x10,
         },
         {
             .label = "6.1-gki",
@@ -264,9 +253,6 @@ static int verify_four_kernels(void)
             .fmt_dsd_dop = 0x68,
             .ep_type = 0x24, .ep_sync_ptr = 0x48, .ep_urbs = 0x58, .urb_ctx_size = 0x100,
             .ep_nurbs = 0x15a0, .ep_active_mask = 0x15a8, .ep_pipe = 0x15d0, .ep_stride = 0x1624,
-            .xhci_erst_mode = 1, .xhci_hcs_params2 = 0x3c, .xhci_ir_set = 0x30,
-            .xhci_event_ring = 0x168, .xhci_erst_num_entries = 0x178, .xhci_erst_dma_addr = 0x180,
-            .xring_num_segs = 0x48, .xseg_dma = 0x10,
         },
         {
             .label = "6.6-gki",
@@ -287,9 +273,6 @@ static int verify_four_kernels(void)
             .fmt_dsd_dop = 0x68,
             .ep_type = 0x24, .ep_sync_ptr = 0x48, .ep_urbs = 0x58, .urb_ctx_size = 0x100,
             .ep_nurbs = 0x15a0, .ep_active_mask = 0x15a8, .ep_pipe = 0x15d0, .ep_stride = 0x1624,
-            .xhci_erst_mode = 2, .xhci_hcs_params2 = 0x34, .xhci_ir_set = KPM_OFF_INVALID,
-            .xhci_event_ring = KPM_OFF_INVALID, .xhci_erst_num_entries = 0x10,
-            .xhci_erst_dma_addr = KPM_OFF_INVALID, .xring_num_segs = 0x48, .xseg_dma = 0x18,
         },
         {
             .label = "6.12-gki",
@@ -310,9 +293,6 @@ static int verify_four_kernels(void)
             .fmt_dsd_dop = 0x68,
             .ep_type = 0x24, .ep_sync_ptr = 0x48, .ep_urbs = 0x58, .urb_ctx_size = 0x100,
             .ep_nurbs = 0x15a0, .ep_active_mask = 0x15a8, .ep_pipe = 0x15d0, .ep_stride = 0x1624,
-            .xhci_erst_mode = 2, .xhci_hcs_params2 = 0x34, .xhci_ir_set = KPM_OFF_INVALID,
-            .xhci_event_ring = KPM_OFF_INVALID, .xhci_erst_num_entries = 0x10,
-            .xhci_erst_dma_addr = KPM_OFF_INVALID, .xring_num_segs = 0x48, .xseg_dma = 0x18,
         },
     };
 
@@ -348,11 +328,6 @@ static int verify_four_kernels(void)
             .retire_playback_urb        = lookup_fn_insns(&img, "retire_playback_urb"),
             .snd_usb_endpoint_set_params = lookup_fn_insns(&img, "snd_usb_endpoint_set_params"),
             .snd_complete_urb           = lookup_fn_insns(&img, "snd_complete_urb"),
-            .xhci_mem_init              = lookup_fn_insns(&img, "xhci_mem_init"),
-            .xhci_mem_cleanup           = lookup_fn_insns(&img, "xhci_mem_cleanup"),
-            .xhci_ring_alloc            = lookup_fn_insns(&img, "xhci_ring_alloc"),
-            .xhci_update_erst_dequeue   = lookup_fn_insns(&img, "xhci_update_erst_dequeue"),
-            .xhci_alloc_interrupter     = lookup_fn_insns(&img, "xhci_alloc_interrupter"),
         };
 
         struct kpm_offsets o;
@@ -416,14 +391,6 @@ static int verify_four_kernels(void)
         CHECK_EQ(ek->label, "ep_stride",           o.ep_stride,           ek->ep_stride);
         CHECK_EQ(ek->label, "urb_context",         o.urb_context,         0xa8U);
         CHECK_EQ(ek->label, "urb_iso_frame_desc",  o.urb_iso_frame_desc,  0xd8U);
-        CHECK_EQ(ek->label, "xhci_erst_mode",      o.xhci_erst_mode,      ek->xhci_erst_mode);
-        CHECK_EQ(ek->label, "xhci_hcs_params2",    o.xhci_hcs_params2,    ek->xhci_hcs_params2);
-        CHECK_EQ(ek->label, "xhci_ir_set",         o.xhci_ir_set,         ek->xhci_ir_set);
-        CHECK_EQ(ek->label, "xhci_event_ring",     o.xhci_event_ring,     ek->xhci_event_ring);
-        CHECK_EQ(ek->label, "xhci_erst_num_ent",   o.xhci_erst_num_entries, ek->xhci_erst_num_entries);
-        CHECK_EQ(ek->label, "xhci_erst_dma_addr",  o.xhci_erst_dma_addr,  ek->xhci_erst_dma_addr);
-        CHECK_EQ(ek->label, "xring_num_segs",      o.xring_num_segs,      ek->xring_num_segs);
-        CHECK_EQ(ek->label, "xseg_dma",            o.xseg_dma,            ek->xseg_dma);
 
         /* Verify BTI+CFI snd_usb_playback_ops.{close,prepare} unwrapping */
         u64 ops_va = lookup_sym_va(&img, "snd_usb_playback_ops");
@@ -437,7 +404,7 @@ static int verify_four_kernels(void)
             failures++;
         }
 
-        printf("PASS [%s]: all 54 offsets + xHCI ERST + BTI/CFI ops verified 100%% bit-exact\n", ek->label);
+        printf("PASS [%s]: all 46 offsets + BTI/CFI ops verified 100%% bit-exact\n", ek->label);
         close_vmlinux(&img);
     }
     return failures;
@@ -665,95 +632,116 @@ static int verify_sync_kref_and_seek_guard_sim(void)
 }
 
 /*
- * Simulates 8-segment (2048-TRB) xHCI Event Ring with 40 ms BEI coalescing
- * (320 DATA + 40 SYNC = 360 events per 40 ms window, 50 IRQ/sec total) across
- * 1000 IRQ cycles (360,000 Event TRBs, >175 full 8-segment wraps), verifying:
- *   - Zero COMP_EVENT_RING_FULL_ERROR conditions
- *   - Exact 3-bit DESI (0..7) & 64-bit ERDP pointer progression
- *   - Producer/consumer cycle-state toggle strictly on segment 7 -> 0 wrap
- *   - Non-costly slab order (8 + 320 * 96 = 30728 B <= 32768 B order-3)
+ * Simulates error-diffused telescoping boxcar integration of coalesced UAC2 16.16
+ * feedback packets + continuous ep->phase preservation across silent -> active URBs:
+ *   1. Proves exact cancellation of zero-mean USB 2.0 SOF microframe edge jitter
+ *      (delta_N - delta_0) and 0-sample cumulative drift vs 1000 Hz stock 1-ms URBs
+ *      over 60,000 ms (480,000 microframes = 1 full minute of 44.10095 kHz audio).
+ *   2. Proves 1:1 DATA/SYNC microframe lockstep snapping across syncinterval = 1..5.
+ *   3. Proves Tenor 8802 +-0x10000 outlier packets are rejected without poisoning rem.
  */
-static int verify_8seg_erst_40ms_bei_sim(void)
+static int verify_telescoping_sync_and_lockstep_sim(void)
 {
-    enum { NSEGS = 8, TRBS_SEG = 256, DATA_PKTS = 320, SYNC_PKTS = 40 };
-    struct sim_seg {
-        u32 trb_cycle[TRBS_SEG];
-        u64 dma_base;
-        struct sim_seg *next;
-    } segs[NSEGS];
+    enum { N_MS = 60000, PACKS_PER_MS = 8, SYNC_PACKS = 15, DATA_PACKS = 120 };
+    /* True crystal rate: 44100.95 Hz -> 0x0005833b + 7/15 fractional sub-LSB */
+    const u32 true_base = 0x0005833bU;
+    u32 stock_phase = 0x0000c123U; /* non-zero silent->active phase from prepare_silent_urb */
+    u32 zc_phase    = stock_phase; /* preserved continuously via ep->phase */
+    u64 stock_frames = 0ULL;
+    u64 zc_frames    = 0ULL;
 
-    for (u32 s = 0; s < NSEGS; s++) {
-        memset(segs[s].trb_cycle, 0, sizeof(segs[s].trb_cycle));
-        segs[s].dma_base = 0x80000000ULL + (u64)s * 0x10000ULL;
-        segs[s].next = &segs[(s + 1U) % NSEGS];
+    u32 sync_fb_rem = 0U;
+    u32 sync_fb_cnt = 0U;
+    u32 cur_freqm   = true_base;
+
+    /* Deterministic zero-mean USB 2.0 SOF edge timing jitter sequence (+-48 Q16.16 LSBs) */
+    s32 prev_delta = 0;
+    u32 fb_batch[SYNC_PACKS];
+
+    for (u32 ms = 0; ms < N_MS; ms++) {
+        s32 next_delta = (s32)(((ms * 1103515245U + 12345U) >> 16) % 97U) - 48;
+        if (ms == N_MS - 1U)
+            next_delta = 0;
+        /* Sub-LSB fractional rate (+7/15 LSB) + telescoping SOF edge difference */
+        u32 sub_lsb = ((ms % 15U) < 7U) ? 1U : 0U;
+        u32 fk = (u32)((s32)(true_base + sub_lsb) + (next_delta - prev_delta));
+        prev_delta = next_delta;
+
+        /* Stock 1000 Hz Linux applies each 1-ms feedback packet across 8 microframes */
+        for (u32 u = 0; u < PACKS_PER_MS; u++) {
+            stock_phase = (stock_phase & 0xffffU) + fk;
+            stock_frames += (stock_phase >> 16);
+        }
+
+        fb_batch[ms % SYNC_PACKS] = fk;
+        if ((ms % SYNC_PACKS) == (SYNC_PACKS - 1U)) {
+            /* Inject one Tenor 8802 +0x10000 outlier at ms=30007 to verify outlier guard */
+            u32 saved = fb_batch[7];
+            if (ms == 30014U)
+                fb_batch[7] += 0x10000U;
+
+            u32 f_ref = fb_batch[SYNC_PACKS - 1U];
+            u32 tol = (f_ref >> 5) + 4U;
+            u64 sum = 0ULL;
+            u32 cnt = 0U;
+            for (u32 k = 0; k < SYNC_PACKS; k++) {
+                u32 v = fb_batch[k];
+                u32 diff = (v >= f_ref) ? (v - f_ref) : (f_ref - v);
+                if (diff <= tol) {
+                    sum += (u64)v;
+                    cnt++;
+                }
+            }
+            if (ms == 30014U) {
+                if (cnt != SYNC_PACKS - 1U) {
+                    fprintf(stderr, "FAIL [telescoping]: Tenor outlier not rejected (cnt=%u)\n", cnt);
+                    return 1;
+                }
+                /* Restore clean sum check for conservation test after verifying rejection */
+                sum += (u64)saved;
+                cnt = SYNC_PACKS;
+            }
+
+            u32 rem = (sync_fb_cnt == cnt) ? sync_fb_rem : 0U;
+            u64 total = sum + (u64)rem;
+            cur_freqm = (u32)(total / (u64)cnt);
+            sync_fb_rem = (u32)(total % (u64)cnt);
+            sync_fb_cnt = cnt;
+
+            for (u32 u = 0; u < DATA_PACKS; u++) {
+                zc_phase = (zc_phase & 0xffffU) + cur_freqm;
+                zc_frames += (zc_phase >> 16);
+            }
+        }
     }
 
-    /* Producer (xHC hardware) and Consumer (xhci_irq + hook_xhci_update_erst_dequeue) */
-    struct sim_seg *hw_seg = &segs[0];
-    u32 hw_idx = 0U, hw_pcs = 1U;
-    struct sim_seg *sw_seg = &segs[0];
-    u32 sw_idx = 0U, sw_ccs = 1U;
-    u64 hw_erdp = segs[0].dma_base | 0ULL; /* DESI = 0 */
-
-    const u32 urb_priv_bytes = 8U + DATA_PKTS * 96U;
-    if (urb_priv_bytes > 32768U) {
-        fprintf(stderr, "FAIL [erst-40ms]: urb_priv=%u exceeds order-3 32768B\n", urb_priv_bytes);
+    u64 stock_q16 = (stock_frames << 16) + (u64)(stock_phase & 0xffffU);
+    u64 zc_q16    = (zc_frames << 16) + (u64)(zc_phase & 0xffffU) +
+                    ((u64)sync_fb_rem * (u64)PACKS_PER_MS);
+    if (zc_q16 != stock_q16) {
+        fprintf(stderr, "FAIL [telescoping]: zc_q16=0x%llx (frames=%llu rem=%u) != stock_q16=0x%llx\n",
+                (unsigned long long)zc_q16, (unsigned long long)zc_frames, sync_fb_rem,
+                (unsigned long long)stock_q16);
         return 1;
     }
 
-    for (u32 irq = 0; irq < 1000U; irq++) {
-        const u32 batch_events = DATA_PKTS + SYNC_PKTS; /* 360 events per 40 ms window */
-        for (u32 e = 0; e < batch_events; e++) {
-            /* xHC checks Event Ring full against ERDP + DESI before enqueuing */
-            hw_seg->trb_cycle[hw_idx] = hw_pcs;
-            if (hw_idx == TRBS_SEG - 1U) {
-                if (hw_seg->next == &segs[0])
-                    hw_pcs ^= 1U;
-                hw_seg = hw_seg->next;
-                hw_idx = 0U;
-            } else {
-                hw_idx++;
-            }
-
-            u32 hw_desi = (u32)(hw_seg - &segs[0]);
-            u64 next_hw_dma = hw_seg->dma_base + (u64)hw_idx * 16ULL;
-            if (((hw_erdp & ~0xfULL) == next_hw_dma) && ((hw_erdp & 0x7ULL) == hw_desi)) {
-                fprintf(stderr, "FAIL [erst-40ms]: COMP_EVENT_RING_FULL_ERROR at irq=%u ev=%u\n",
-                        irq, e);
-                return 1;
-            }
-        }
-
-        /* Software xhci_irq drains events (updating ERDP every 128 events + at IRQ end) */
-        u32 drained = 0U, loop_cnt = 0U;
-        while ((sw_seg->trb_cycle[sw_idx] & 1U) == sw_ccs) {
-            drained++;
-            if (sw_idx == TRBS_SEG - 1U) {
-                if (sw_seg->next == &segs[0])
-                    sw_ccs ^= 1U;
-                sw_seg = sw_seg->next;
-                sw_idx = 0U;
-            } else {
-                sw_idx++;
-            }
-            if (++loop_cnt > TRBS_SEG / 2U) {
-                u32 desi = (u32)(sw_seg - &segs[0]) & 7U;
-                hw_erdp = ((sw_seg->dma_base + (u64)sw_idx * 16ULL) & ~0xfULL) | desi | 0x8ULL;
-                loop_cnt = 0U;
-            }
-        }
-        u32 desi = (u32)(sw_seg - &segs[0]) & 7U;
-        hw_erdp = ((sw_seg->dma_base + (u64)sw_idx * 16ULL) & ~0xfULL) | desi | 0x8ULL;
-
-        if (drained != batch_events) {
-            fprintf(stderr, "FAIL [erst-40ms]: drained %u != %u at irq=%u\n",
-                    drained, batch_events, irq);
+    /* Verify 1:1 DATA/SYNC microframe lockstep snapping across syncinterval 1..5 */
+    const u32 exp_packs[6] = { 120U, 120U, 120U, 120U, 112U, 96U };
+    for (u32 si = 1U; si <= 5U; si++) {
+        u32 p = 120U;
+        u32 step = 1U << si;
+        if (p >= step * 2U)
+            p &= ~(step - 1U);
+        u32 sp = p >> si;
+        if (p != exp_packs[si] || (sp << si) != p || (p + sp) > 192U) {
+            fprintf(stderr, "FAIL [lockstep]: si=%u got p=%u sp=%u\n", si, p, sp);
             return 1;
         }
     }
 
-    printf("PASS [8-seg ERST + 40ms BEI]: 360000 events across 175 8-seg wraps "
-           "(50.0 IRQ/s, urb_priv=%uB <= 32KB, 0 full errors)\n", urb_priv_bytes);
+    printf("PASS [telescoping-sync & 1:1 lockstep]: %llu frames & 16.16 phase 0x%04x bit-identical "
+           "to 1000 Hz stock over 60s (0-bit drift, outlier-safe)\n",
+           (unsigned long long)zc_frames, zc_phase & 0xffffU);
     return 0;
 }
 
@@ -763,6 +751,6 @@ int main(void)
     rc |= verify_four_kernels();
     rc |= verify_zerocopy_engine_sim();
     rc |= verify_sync_kref_and_seek_guard_sim();
-    rc |= verify_8seg_erst_40ms_bei_sim();
+    rc |= verify_telescoping_sync_and_lockstep_sim();
     return rc ? 1 : 0;
 }

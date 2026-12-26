@@ -7,7 +7,7 @@
  *   - KPatch-Next, KernelPatch 0.11..0.14 / APatch, SukiSU-Ultra / ReSukiSU
  *   - Android GKI & custom ARM64 kernels 5.10 / 5.15 / 6.1 / 6.6 / 6.12+ (4K & 16K pages)
  *
- * Five synergistic EL1 optimizations (strictly fail-closed with 0-overhead fallback):
+ * Four synergistic EL1 optimizations (strictly fail-closed with 0-overhead fallback):
  *   1. Native Zero-Copy Coherent Isochronous DMA Ring (SNDRV_DMA_TYPE_DEV + 1 tail page):
  *      Eliminates vmalloc double-allocation and 100% of copy_to_urb() PCM memcpy in HI_SOFTIRQ.
  *      xHCI reads Isochronous TRBs straight from userspace's coherent mmap ring (L2/L3 snoop
@@ -17,14 +17,11 @@
  *      100% of steady-state SNDRV_PCM_IOCTL_SYNC_PTR syscalls and stream spinlocks.
  *   3. Offset-Free 6.x lowlatency_playback Neutralization:
  *      Preserves autonomous softirq URB streaming without requiring .ack SYNC_PTR wakeups.
- *   4. Multi-Segment xHCI Event Ring Expander (8 segments = 2048 Event TRBs across 5.10..6.12+):
- *      Lifts the stock 1-segment (256-event) COMP_EVENT_RING_FULL_ERROR ceiling on 5.10/6.1
- *      (with full 3-bit ERDP DESI tracking) and 2-segment ceiling on 6.6/6.12+, while leaving
- *      Qualcomm ADSP secondary offload interrupters (xhci-sec) 100% untouched.
- *   5. Rate-Adaptive Sub-Audible xHCI BEI Coalescing (40 ms / 25.0 Hz @ <=96 kHz -> 50 IRQ/s
- *      total, 41.4x lower than stock; 20 ms @ 176.4/192 kHz; 15 ms @ >=352.8 kHz):
- *      Bounded strictly <= PAGE_ALLOC_COSTLY_ORDER (order-3, 32 KB) with automatic fallback
- *      to 15 ms if the active controller's Event Ring has not been expanded yet.
+ *   4. Single-Segment-Native Rate-Adaptive xHCI BEI + Error-Diffused Telescoping SYNC:
+ *      15 ms (120 packs @ <=96 kHz, 133.3 IRQ/s), 12 ms (96 packs @ <=192 kHz), 10 ms (80 packs
+ *      @ >=352.8 kHz) aligned to 1:1 syncinterval microframe lockstep without invasive xHCI
+ *      hardirq hooks, keeping DAC on-chip SRAM FIFOs inside static-PLL zero-jitter deadband
+ *      while telescoping 100% of coalesced UAC2 16.16 feedback packets with 0-bit drift.
  */
 #define KPM_FREESTANDING 1
 
@@ -33,23 +30,20 @@
 #include "kpm_usb_audio_uapi.h"
 
 KPM_NAME("usb_audio_zc");
-KPM_VERSION("1.1.0");
+KPM_VERSION("1.2.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("NLPlayer");
-KPM_DESCRIPTION("Hardware Zero-Copy USB Audio, Lock-Free Mmap Sync & Sub-Audible xHCI BEI");
+KPM_DESCRIPTION("Hardware Zero-Copy USB Audio, Lock-Free Mmap Sync & Telescoping BEI");
 
 #define KPM_MAX_SLOTS               4U
-#define KPM_MAX_XHCI_HOSTS          4U
 #define KPM_MAX_URBS                12U
 #define KPM_ZC_DATA_NURBS           2U
 #define KPM_ZC_SYNC_NURBS           2U
-#define KPM_ZC_FALLBACK_MS          15U
-#define KPM_ZC_MAX_TARGET_MS        42U
-#define KPM_ZC_DATA_MAX_PACKS       336U  /* 8 + 336*96 = 32264 B <= 32768 B (order-3 non-costly) */
-#define KPM_ZC_SYNC_MAX_PACKS       160U  /* 160 * 4 B = 640 B (40 ms even @ XMOS bRefresh=1) */
-#define KPM_ZC_SYNC_SLICE_BYTES     640UL /* 2 * 640 B = 1280 B top of 4 KB tail page */
-#define KPM_XHCI_TARGET_ERST_SEGS   8U    /* 8 * 256 = 2048 Event TRBs (3-bit DESI 0..7) */
-#define KPM_XHCI_TYPE_EVENT         6U
+#define KPM_ZC_MIN_TARGET_MS        6U
+#define KPM_ZC_MAX_TARGET_MS        15U
+#define KPM_ZC_DATA_MAX_PACKS       120U  /* 2 * 120 = 240 TRBs < 255 1-seg xHCI Transfer/Event Ring */
+#define KPM_ZC_SYNC_MAX_PACKS       64U   /* 64 * 4 B = 256 B (15 ms even @ XMOS bRefresh=1 / 250 us) */
+#define KPM_ZC_SYNC_SLICE_BYTES     256UL /* 2 * 256 B = 512 B top of 4 KB tail page */
 
 /* Linux kernel constants (arch-invariant across ARM64 5.10..7.x) */
 #define GFP_KERNEL_VAL          0xcc0U
@@ -135,32 +129,6 @@ static ATTR_INLINE bool kpm_attr_is_wb_coherent(u32 attr)
     return (hi >= 0x8U && hi != 0x4U) && (lo >= 0x8U && lo != 0x4U);
 }
 
-/* ARM64 Linux-equivalent ordered MMIO primitives for xHCI Interrupter Register Set */
-static ATTR_INLINE u32 kpm_mmio_readl(const volatile void *addr)
-{
-    u32 val;
-    asm volatile("ldr %w0, [%1]\n\tdmb oshld" : "=r"(val) : "r"(addr) : "memory");
-    return val;
-}
-
-static ATTR_INLINE void kpm_mmio_writel(u32 val, volatile void *addr)
-{
-    asm volatile("dmb oshst\n\tstr %w0, [%1]" :: "r"(val), "r"(addr) : "memory");
-}
-
-static ATTR_INLINE u64 kpm_mmio_readq_lo_hi(const u8 *addr)
-{
-    u32 lo = kpm_mmio_readl(addr);
-    u32 hi = kpm_mmio_readl(addr + 4U);
-    return (u64)lo | ((u64)hi << 32);
-}
-
-static ATTR_INLINE void kpm_mmio_writeq_lo_hi(u64 val, u8 *addr)
-{
-    kpm_mmio_writel((u32)val, addr);
-    kpm_mmio_writel((u32)(val >> 32), addr + 4U);
-}
-
 /* Unwrap Clang jump-table CFI stub (`[bti c / nop ...] b <target>`) if present */
 static ATTR_INLINE uintptr_t kpm_unwrap_cfi_branch(uintptr_t addr)
 {
@@ -197,9 +165,9 @@ struct ATTR_ALIGNED(64) kpm_zc_slot {
     u32 stride;                     /* 0x38: PCM frame byte stride */
     u32 submit_off;                 /* 0x3c: next microframe byte offset in ring_dma */
 
-    /* --- Cache line 1: packet phase state & stream flags --- */
-    u32 phase;                      /* 0x40: 16.16 UAC feedback fractional phase */
-    u32 sample_accum;               /* 0x44: adaptive/sync fallback accumulator */
+    /* --- Cache line 1: packet rate state, telescoping SYNC integrator & stream flags --- */
+    u32 sync_fb_rem;                /* 0x40: sub-LSB error-diffusion remainder for SYNC avg */
+    u32 sync_fb_cnt;                /* 0x44: packet count associated with sync_fb_rem */
     u32 sample_rem;                 /* 0x48: adaptive remainder per packet */
     u32 pps;                        /* 0x4c: Isochronous packets per second */
     u32 packsize0;                  /* 0x50: base packet frames */
@@ -226,8 +194,8 @@ struct ATTR_ALIGNED(64) kpm_zc_slot {
 
     /* --- Cache line 2+: URB DMA restoration & persistent mmap pages --- */
     u32 rewind_guard_frames;
-    u8 erst_segs;
     u8 target_ms_used;
+    u8 pad0;
     u16 pad1;
     size_t ring_alloc_bytes;
     void *sysdev;
@@ -250,27 +218,16 @@ struct ATTR_ALIGNED(64) kpm_zc_slot {
     u32 orig_sync_len[KPM_ZC_SYNC_NURBS];
 };
 
-_Static_assert(__builtin_offsetof(struct kpm_zc_slot, phase) == 64UL,
+_Static_assert(__builtin_offsetof(struct kpm_zc_slot, sync_fb_rem) == 64UL,
                "kpm_zc_slot cache line 0 must be exactly 64 bytes");
 _Static_assert(__builtin_offsetof(struct kpm_zc_slot, rewind_guard_frames) == 128UL,
                "kpm_zc_slot cache line 1 must be exactly 64 bytes");
-
-/* Live mounted xHCI host Event Ring capacity tracker */
-struct kpm_xhci_host_entry {
-    void *xhci;
-    void *sysdev;
-    u32 erst_segs;
-    u32 needs_5x_deq;
-};
 
 /* Global runtime state */
 static kp_kallsyms_lookup_fn_t g_kallsyms_lookup;
 static struct kpm_offsets g_off;
 static struct kpm_zc_slot g_slots[KPM_MAX_SLOTS];
-static struct kpm_xhci_host_entry g_xhci_hosts[KPM_MAX_XHCI_HOSTS];
-static void *volatile g_cur_init_xhci;
-static volatile u32 g_target_ms_override; /* 0 = auto (40/20/15 ms), or explicit 6..42 ms */
-static volatile u32 g_max_erst_segs_seen;
+static volatile u32 g_target_ms_override; /* 0 = auto (15/12/10 ms), or explicit 6..15 ms */
 static volatile u32 g_slot_lock;
 static volatile u32 g_active_slots;
 static volatile u32 g_ready;
@@ -311,13 +268,6 @@ typedef int (*fn_prepare_playback_urb_t)(void *subs, void *urb, unsigned long in
 typedef void (*fn_retire_playback_urb_t)(void *subs, void *urb);
 typedef void (*fn_snd_complete_urb_t)(void *urb);
 typedef void (*fn_usb_free_coherent_t)(void *dev, size_t size, void *addr, dma_addr_t dma);
-typedef int (*fn_xhci_mem_init_t)(void *xhci, gfp_t flags);
-typedef void (*fn_xhci_mem_cleanup_t)(void *xhci);
-typedef void *(*fn_xhci_ring_alloc_t)(void *xhci, unsigned int num_segs,
-                                      unsigned int cycle_state, unsigned int type,
-                                      unsigned int max_packet, gfp_t flags);
-typedef void (*fn_xhci_update_erst_dequeue_t)(void *xhci, void *event_ring_deq);
-typedef void *(*fn_xhci_alloc_interrupter_t)(void *xhci, int segs, gfp_t flags);
 
 static void *target_snd_pcm_common_ioctl;
 static void *target_snd_pcm_mmap;
@@ -331,11 +281,6 @@ static void *target_snd_complete_urb;
 static void *target_usb_free_coherent;
 static void *target_usb_free_urb;
 static void *target_snd_usb_playback_ops;
-static void *target_xhci_mem_init;
-static void *target_xhci_mem_cleanup;
-static void *target_xhci_ring_alloc;
-static void *target_xhci_update_erst_dequeue;
-static void *target_xhci_alloc_interrupter;
 
 static uintptr_t body_snd_usb_pcm_prepare;
 static uintptr_t body_snd_usb_pcm_close;
@@ -353,11 +298,6 @@ static fn_retire_playback_urb_t         orig_retire_playback_urb;
 static fn_snd_complete_urb_t            orig_snd_complete_urb;
 static fn_usb_free_coherent_t           orig_usb_free_coherent;
 static fn_usb_free_urb_t                orig_usb_free_urb;
-static fn_xhci_mem_init_t               orig_xhci_mem_init;
-static fn_xhci_mem_cleanup_t            orig_xhci_mem_cleanup;
-static fn_xhci_ring_alloc_t             orig_xhci_ring_alloc;
-static fn_xhci_update_erst_dequeue_t    orig_xhci_update_erst_dequeue;
-static fn_xhci_alloc_interrupter_t      orig_xhci_alloc_interrupter;
 
 /* Tiny IRQ-masked TTAS spinlock for cold open/close slot allocation */
 static ATTR_INLINE unsigned long kpm_slot_lock_irqsave(void)
@@ -397,229 +337,6 @@ static ATTR_INLINE struct kpm_zc_slot *kpm_find_slot_by_subs(const void *subs)
             return &g_slots[i];
     }
     return NULL;
-}
-
-/*
- * Multi-Segment xHCI Event Ring Expander (8 segments = 2048 Event TRBs)
- * Tracks live expanded Event Ring depth per controller sysdev and leaves
- * Qualcomm ADSP secondary offload interrupters (xhci-sec) untouched.
- */
-static ATTR_COLD void kpm_register_xhci_host(void *xhci, void *sysdev,
-                                             u32 erst_segs, u32 needs_5x_deq)
-{
-    if (!xhci || !sysdev || erst_segs == 0U)
-        return;
-    unsigned long daif = kpm_slot_lock_irqsave();
-    s32 free_idx = -1;
-    for (u32 i = 0; i < KPM_MAX_XHCI_HOSTS; i++) {
-        if (g_xhci_hosts[i].xhci == xhci || g_xhci_hosts[i].sysdev == sysdev) {
-            free_idx = (s32)i;
-            break;
-        }
-        if (free_idx < 0 && g_xhci_hosts[i].xhci == NULL)
-            free_idx = (s32)i;
-    }
-    if (free_idx >= 0) {
-        g_xhci_hosts[free_idx].xhci = xhci;
-        g_xhci_hosts[free_idx].sysdev = sysdev;
-        g_xhci_hosts[free_idx].erst_segs = erst_segs;
-        g_xhci_hosts[free_idx].needs_5x_deq = needs_5x_deq;
-    }
-    if (erst_segs > READ_ONCE(g_max_erst_segs_seen))
-        WRITE_ONCE(g_max_erst_segs_seen, erst_segs);
-    kpm_slot_unlock_irqrestore(daif);
-}
-
-static ATTR_COLD void kpm_unregister_xhci_host(const void *xhci)
-{
-    if (!xhci)
-        return;
-    unsigned long daif = kpm_slot_lock_irqsave();
-    for (u32 i = 0; i < KPM_MAX_XHCI_HOSTS; i++) {
-        if (g_xhci_hosts[i].xhci == xhci) {
-            kpm_memzero(&g_xhci_hosts[i], sizeof(g_xhci_hosts[i]));
-            break;
-        }
-    }
-    kpm_slot_unlock_irqrestore(daif);
-}
-
-static ATTR_COLD u32 kpm_lookup_xhci_erst_segs(const void *sysdev)
-{
-    u32 segs = 1U;
-    if (!sysdev)
-        return 1U;
-    unsigned long daif = kpm_slot_lock_irqsave();
-    for (u32 i = 0; i < KPM_MAX_XHCI_HOSTS; i++) {
-        if (g_xhci_hosts[i].xhci != NULL && g_xhci_hosts[i].sysdev == sysdev) {
-            if (g_xhci_hosts[i].erst_segs > segs)
-                segs = g_xhci_hosts[i].erst_segs;
-            break;
-        }
-    }
-    kpm_slot_unlock_irqrestore(daif);
-    return segs;
-}
-
-static ATTR_COLD bool kpm_has_live_5x_erst_hosts(void)
-{
-    bool busy = false;
-    unsigned long daif = kpm_slot_lock_irqsave();
-    for (u32 i = 0; i < KPM_MAX_XHCI_HOSTS; i++) {
-        if (g_xhci_hosts[i].xhci != NULL && g_xhci_hosts[i].needs_5x_deq != 0U) {
-            busy = true;
-            break;
-        }
-    }
-    kpm_slot_unlock_irqrestore(daif);
-    return busy;
-}
-
-static ATTR_COLD void hook_xhci_mem_cleanup(void *xhci)
-{
-    kpm_unregister_xhci_host(xhci);
-    orig_xhci_mem_cleanup(xhci);
-}
-
-/* Mode 1 (5.10..6.4): Scoped strictly to primary xhci_mem_init Event Ring allocation */
-static ATTR_HOT void *hook_xhci_ring_alloc(void *xhci, unsigned int num_segs,
-                                           unsigned int cycle_state, unsigned int type,
-                                           unsigned int max_packet, gfp_t flags)
-{
-    if (unlikely(xhci != NULL && xhci == READ_ONCE(g_cur_init_xhci) &&
-                 type == KPM_XHCI_TYPE_EVENT && num_segs == 1U)) {
-        u32 hcs2 = *(const u32 *)((const u8 *)xhci + g_off.xhci_hcs_params2);
-        u32 max_segs = 1U << ((hcs2 >> 4) & 0xfU);
-        u32 target = (max_segs < KPM_XHCI_TARGET_ERST_SEGS)
-            ? max_segs
-            : KPM_XHCI_TARGET_ERST_SEGS;
-        if (target > 1U) {
-            void *ring = orig_xhci_ring_alloc(xhci, target, cycle_state,
-                                              type, max_packet, flags);
-            if (likely(ring != NULL))
-                return ring;
-        }
-    }
-    return orig_xhci_ring_alloc(xhci, num_segs, cycle_state, type, max_packet, flags);
-}
-
-/* Mode 1 (5.10..6.4): Latches expanded ERSTSZ & ERSTBA while xHC is halted before xhci_run */
-static ATTR_COLD int hook_xhci_mem_init(void *xhci, gfp_t flags)
-{
-    WRITE_ONCE(g_cur_init_xhci, xhci);
-    int rc = orig_xhci_mem_init(xhci, flags);
-    WRITE_ONCE(g_cur_init_xhci, NULL);
-
-    if (rc == 0 && xhci != NULL) {
-        void *evt_ring = *(void **)((u8 *)xhci + g_off.xhci_event_ring);
-        void *main_hcd = *(void **)xhci;
-        void *sysdev = main_hcd ? *(void **)((u8 *)main_hcd + g_off.ubus_sysdev) : NULL;
-        u32 nsegs = evt_ring ? *(u32 *)((u8 *)evt_ring + g_off.xring_num_segs) : 0U;
-        u32 nents = *(u32 *)((u8 *)xhci + g_off.xhci_erst_num_entries);
-
-        if (evt_ring && nsegs > 1U && nsegs <= KPM_XHCI_TARGET_ERST_SEGS && nents == nsegs) {
-            u8 *ir_set = *(u8 **)((u8 *)xhci + g_off.xhci_ir_set);
-            void *first_seg = *(void **)evt_ring;
-            u64 erst_dma = *(u64 *)((u8 *)xhci + g_off.xhci_erst_dma_addr);
-            u64 first_dma = first_seg ? *(u64 *)((u8 *)first_seg + g_off.xseg_dma) : 0ULL;
-
-            if (ir_set && erst_dma != 0ULL && first_dma != 0ULL) {
-                /* xHCI Spec 4.9.4 / 5.5.2.3: program ERSTSZ, ERDP (DESI=0), then ERSTBA */
-                u32 sz = (kpm_mmio_readl(ir_set + 0x08U) & 0xffff0000U) | nsegs;
-                kpm_mmio_writel(sz, ir_set + 0x08U);
-
-                u64 erdp = (first_dma & ~0xfULL);
-                kpm_mmio_writeq_lo_hi(erdp, ir_set + 0x18U);
-
-                u64 base = (kpm_mmio_readq_lo_hi(ir_set + 0x10U) & 0x3fULL) |
-                           (erst_dma & ~0x3fULL);
-                kpm_mmio_writeq_lo_hi(base, ir_set + 0x10U);
-
-                if (sysdev)
-                    kpm_register_xhci_host(xhci, sysdev, nsegs, 1U);
-                return rc;
-            }
-        }
-        if (sysdev && nsegs >= 1U)
-            kpm_register_xhci_host(xhci, sysdev, 1U, 0U);
-    }
-    return rc;
-}
-
-/* Mode 1 (5.10..6.4): Writes 3-bit DESI (segment index 0..7) + ERST_EHB into ERDP */
-static ATTR_HOT void hook_xhci_update_erst_dequeue(void *xhci, void *event_ring_deq)
-{
-    if (likely(xhci != NULL)) {
-        void *evt_ring = *(void **)((u8 *)xhci + g_off.xhci_event_ring);
-        if (likely(evt_ring != NULL)) {
-            u32 nsegs = *(u32 *)((u8 *)evt_ring + g_off.xring_num_segs);
-            if (nsegs > 1U && nsegs <= KPM_XHCI_TARGET_ERST_SEGS) {
-                u8 *ir_set = *(u8 **)((u8 *)xhci + g_off.xhci_ir_set);
-                if (unlikely(!ir_set))
-                    return;
-                u64 temp_64 = kpm_mmio_readq_lo_hi(ir_set + 0x18U);
-                void *cur_deq = *(void **)((u8 *)evt_ring + g_off.xring_dequeue);
-
-                if (event_ring_deq != cur_deq) {
-                    void *deq_seg = *(void **)((u8 *)evt_ring + g_off.xring_deq_seg);
-                    void *first_seg = *(void **)evt_ring;
-                    if (likely(deq_seg != NULL && first_seg != NULL && cur_deq != NULL)) {
-                        u8 *trbs = *(u8 **)deq_seg;
-                        uintptr_t diff = (uintptr_t)cur_deq - (uintptr_t)trbs;
-                        if (likely((uintptr_t)cur_deq >= (uintptr_t)trbs && diff < 4096UL)) {
-                            u64 seg_dma = *(u64 *)((u8 *)deq_seg + g_off.xseg_dma);
-                            u64 deq_dma = seg_dma + (u64)diff;
-                            if (likely(deq_dma != 0ULL)) {
-                                u32 desi = 0U;
-                                void *s = first_seg;
-                                for (u32 k = 0; k < nsegs; k++) {
-                                    if (s == deq_seg) {
-                                        desi = k & 0x7U;
-                                        break;
-                                    }
-                                    s = *(void **)((u8 *)s + 0x8U);
-                                    if (!s)
-                                        break;
-                                }
-                                u64 new_ptr = (deq_dma & ~0xfULL) | (u64)desi;
-                                if ((temp_64 & ~0x8ULL) == new_ptr)
-                                    return;
-                                temp_64 = new_ptr;
-                            }
-                        }
-                    }
-                }
-                temp_64 |= 0x8ULL; /* ERST_EHB (RW1C) */
-                kpm_mmio_writeq_lo_hi(temp_64, ir_set + 0x18U);
-                return;
-            }
-        }
-    }
-    orig_xhci_update_erst_dequeue(xhci, event_ring_deq);
-}
-
-/* Mode 2 (6.5+: 6.6 / 6.12+): Expands primary interrupter (segs == 0) natively */
-static ATTR_COLD void *hook_xhci_alloc_interrupter(void *xhci, int segs, gfp_t flags)
-{
-    if (xhci != NULL && segs == 0) {
-        u32 hcs2 = *(const u32 *)((const u8 *)xhci + g_off.xhci_hcs_params2);
-        u32 max_segs = 1U << ((hcs2 >> 4) & 0xfU);
-        u32 target = (max_segs < KPM_XHCI_TARGET_ERST_SEGS)
-            ? max_segs
-            : KPM_XHCI_TARGET_ERST_SEGS;
-        void *ir = orig_xhci_alloc_interrupter(xhci, (int)target, flags);
-        if (unlikely(!ir && target > 2U))
-            ir = orig_xhci_alloc_interrupter(xhci, 0, flags);
-        if (ir != NULL) {
-            u32 nents = *(const u32 *)((const u8 *)ir + g_off.xhci_erst_num_entries);
-            void *main_hcd = *(void **)xhci;
-            void *sysdev = main_hcd ? *(void **)((u8 *)main_hcd + g_off.ubus_sysdev) : NULL;
-            if (sysdev && nents >= 1U)
-                kpm_register_xhci_host(xhci, sysdev, nents, 0U);
-        }
-        return ir;
-    }
-    return orig_xhci_alloc_interrupter(xhci, segs, flags);
 }
 
 /*
@@ -672,8 +389,10 @@ static ATTR_HOT int hook_prepare_playback_urb(void *subs, void *urb, unsigned lo
     const bool fill_max = (slot->fill_max != 0);
     const bool implicit_fb = (slot->is_implicit_fb != 0);
 
-    u32 phase = slot->phase;
-    u32 accum = slot->sample_accum;
+    /* Read live endpoint phase & sample_accum directly so silent -> active & pause -> resume
+     * transitions preserve 100% continuous fractional 16.16 phase without a single step. */
+    u32 phase = *(u32 *)((u8 *)ep + g_off.ep_phase);
+    u32 accum = *(u32 *)((u8 *)ep + g_off.ep_sample_accum);
     const u32 rem = slot->sample_rem;
     const u32 pps = slot->pps;
     const u32 pk0 = slot->packsize0;
@@ -733,9 +452,8 @@ static ATTR_HOT int hook_prepare_playback_urb(void *subs, void *urb, unsigned lo
     }
 
     slot->submit_off = sub_off;
-    slot->phase = phase;
-    slot->sample_accum = accum;
     *(u32 *)((u8 *)ep + g_off.ep_phase) = phase;
+    *(u32 *)((u8 *)ep + g_off.ep_sample_accum) = accum;
 
     slot->urb_zc_bytes[idx] = total_bytes;
     slot->urb_zc_frames[idx] = total_frames;
@@ -818,12 +536,12 @@ static ATTR_HOT void hook_retire_playback_urb(void *subs, void *urb)
 }
 
 /*
- * Hook 3: snd_complete_urb — Bulletproof DMA address restoration & SYNC BEI normalizer.
+ * Hook 3: snd_complete_urb — Bulletproof DMA address restoration & Telescoping SYNC integrator.
  *   1. Restores urb->transfer_dma = orig_urb_dma[idx] BEFORE orig_snd_complete_urb runs,
  *      covering both normal completions, PAUSE silent transitions, and unlinked URBs
  *      (-ENOENT / -ECONNRESET / -ESHUTDOWN / -ENODEV) that bypass retire_playback_urb.
- *   2. Normalizes the freshest valid packet of a multi-packet BEI SYNC feedback URB
- *      into iso_frame_desc[0] / *(u32 *)transfer_buffer for snd_usb_handle_sync_urb.
+ *   2. Integrates all valid packets of a coalesced BEI SYNC feedback URB via error-diffused
+ *      telescoping boxcar summation into iso_frame_desc[0] / *(u32 *)transfer_buffer.
  */
 static ATTR_HOT void hook_snd_complete_urb(void *urb)
 {
@@ -860,21 +578,65 @@ static ATTR_HOT void hook_snd_complete_urb(void *urb)
                         s32 st = *(s32 *)((u8 *)urb + g_off.urb_status);
                         if (likely(st == 0)) {
                             u32 urb_npacks = *(u32 *)((u8 *)urb + g_off.urb_number_of_packets);
+                            if (unlikely(urb_npacks > KPM_ZC_SYNC_MAX_PACKS))
+                                urb_npacks = KPM_ZC_SYNC_MAX_PACKS;
                             struct usb_iso_pkt_desc *desc =
                                 (struct usb_iso_pkt_desc *)((u8 *)urb + g_off.urb_iso_frame_desc);
                             u8 *tbuf = *(u8 **)((u8 *)urb + g_off.urb_transfer_buffer);
                             s32 fresh = -1;
+                            u32 ref_len = 0U;
+                            u32 mask = 0x0fffffffU;
+                            u32 f_ref = 0U;
                             for (s32 k = (s32)urb_npacks - 1; k >= 0; k--) {
-                                if (desc[k].status == 0 && desc[k].actual_length >= 3U) {
-                                    fresh = k;
-                                    break;
+                                u32 alen = desc[k].actual_length;
+                                if (desc[k].status == 0 && alen >= 3U) {
+                                    u32 m = (alen == 3U) ? 0x00ffffffU : 0x0fffffffU;
+                                    u32 fk = (*(const u32 *)(tbuf + ((u32)k * 4U))) & m;
+                                    if (fk != 0U) {
+                                        fresh = k;
+                                        ref_len = alen;
+                                        mask = m;
+                                        f_ref = fk;
+                                        break;
+                                    }
                                 }
                             }
-                            if (likely(fresh > 0)) {
-                                *(u32 *)tbuf = *(const u32 *)(tbuf + ((u32)fresh * 4U));
-                                desc[0].actual_length = desc[fresh].actual_length;
+                            if (likely(fresh >= 0)) {
+                                /* Error-diffused telescoping boxcar integration of all valid
+                                 * feedback packets in the URB: cancels USB 2.0 SOF edge jitter
+                                 * and conserves exact fractional sample rate with 0-bit drift. */
+                                u32 tol = (f_ref >> 5) + 4U;
+                                u64 sum = 0ULL;
+                                u32 cnt = 0U;
+                                for (s32 k = 0; k <= fresh; k++) {
+                                    if (desc[k].status == 0 && desc[k].actual_length == ref_len) {
+                                        u32 fk = (*(const u32 *)(tbuf + ((u32)k * 4U))) & mask;
+                                        if (fk != 0U) {
+                                            u32 diff = (fk >= f_ref) ? (fk - f_ref) : (f_ref - fk);
+                                            if (likely(diff <= tol)) {
+                                                sum += (u64)fk;
+                                                cnt++;
+                                            }
+                                        }
+                                    }
+                                }
+                                u32 f_out = f_ref;
+                                if (likely(cnt > 1U)) {
+                                    u32 rem = (slot->sync_fb_cnt == cnt) ? slot->sync_fb_rem : 0U;
+                                    u64 total = sum + (u64)rem;
+                                    f_out = (u32)(total / (u64)cnt);
+                                    slot->sync_fb_rem = (u32)(total % (u64)cnt);
+                                    slot->sync_fb_cnt = cnt;
+                                } else {
+                                    slot->sync_fb_rem = 0U;
+                                    slot->sync_fb_cnt = 0U;
+                                }
+                                *(u32 *)tbuf = f_out;
+                                desc[0].actual_length = ref_len;
                                 desc[0].status = 0;
-                            } else if (unlikely(fresh < 0)) {
+                            } else {
+                                slot->sync_fb_rem = 0U;
+                                slot->sync_fb_cnt = 0U;
                                 desc[0].actual_length = 0U;
                                 desc[0].status = -EPROTO;
                             }
@@ -1040,7 +802,6 @@ static ATTR_COLD void kpm_upgrade_data_ep(struct kpm_zc_slot *slot, void *ep)
     slot->data_nurbs = orig_nurbs;
     slot->zc_urb_packs = stock_packs;
     slot->bei_deep_active = 0U;
-    slot->erst_segs = 1U;
     slot->target_ms_used = 0U;
 
     /* Skip BEI URB resizing if active_mask != 0 or implicit feedback sink */
@@ -1056,9 +817,6 @@ static ATTR_COLD void kpm_upgrade_data_ep(struct kpm_zc_slot *slot, void *ep)
     if (rate == 0U || pps == 0U || datainterval > 6U)
         return;
 
-    u32 erst_segs = kpm_lookup_xhci_erst_segs(slot->sysdev);
-    slot->erst_segs = (u8)erst_segs;
-
     void *sync_ep = slot->subs ? *(void **)((u8 *)slot->subs + g_off.subs_sync_ep) : NULL;
     u32 syncinterval = 32U;
     if (sync_ep != NULL && sync_ep != ep &&
@@ -1066,37 +824,29 @@ static ATTR_COLD void kpm_upgrade_data_ep(struct kpm_zc_slot *slot, void *ep)
         syncinterval = *(u32 *)((u8 *)sync_ep + g_off.ep_syncinterval);
     }
 
-    /* Rate-adaptive BEI target:
-     *   <=  96 kHz: 40 ms (320 packs @ HS 125 us = 25.00 Hz -> 50.0 IRQ/s total, order-3 safe)
-     *   <= 192 kHz: 20 ms (160 packs = 50.00 Hz, scales with 4x DAC SRAM FIFO drain rate)
-     *   >  192 kHz: 15 ms (120 packs = 66.67 Hz, tight UAC2 feedback agility for 352.8..768 kHz) */
+    /* Single-segment-native rate-adaptive BEI target (0 xHCI hardirq/ERST hooks, 240 < 255 TRBs):
+     *   <=  96 kHz: 15 ms (120 packs @ HS 125 us = 66.67 Hz -> 133.3 IRQ/s, static-PLL deadband)
+     *   <= 192 kHz: 12 ms ( 96 packs @ HS 125 us = 83.33 Hz -> 166.7 IRQ/s, 2x DAC FIFO drain)
+     *   >  192 kHz: 10 ms ( 80 packs @ HS 125 us = 100.0 Hz -> 200.0 IRQ/s, 4x..8x DAC FIFO drain) */
     u32 override_ms = READ_ONCE(g_target_ms_override);
     u32 target_ms;
-    if (override_ms >= 6U && override_ms <= KPM_ZC_MAX_TARGET_MS) {
+    if (override_ms >= KPM_ZC_MIN_TARGET_MS && override_ms <= KPM_ZC_MAX_TARGET_MS) {
         target_ms = override_ms;
     } else if (rate <= 96000U) {
-        target_ms = 40U;
+        target_ms = 15U;
     } else if (rate <= 192000U) {
-        target_ms = 20U;
+        target_ms = 12U;
     } else {
-        target_ms = KPM_ZC_FALLBACK_MS;
+        target_ms = 10U;
     }
-
-    /* Automatic fail-closed Event Ring budget clamp:
-     *   - If ERST is unexpanded (1 seg = 256 Event TRBs), cap strictly to battle-tested 15 ms.
-     *   - On expanded ERST (2..8 segs = 512..2048 Event TRBs), keep DATA+SYNC events <= 75% ring. */
-    if (erst_segs <= 1U && target_ms > KPM_ZC_FALLBACK_MS)
-        target_ms = KPM_ZC_FALLBACK_MS;
 
     u32 target_packs = (pps * target_ms) / 1000U;
     if (target_packs < 1U)
         target_packs = 1U;
     if (target_packs > KPM_ZC_DATA_MAX_PACKS)
         target_packs = KPM_ZC_DATA_MAX_PACKS;
-    if (erst_segs <= 1U && target_packs > 120U)
-        target_packs = 120U;
 
-    u32 max_ev = (erst_segs * 256U * 3U) / 4U;
+    /* Keep DATA + SYNC Event TRBs strictly inside 1-segment 256-TRB Event Ring (<= 192 TRBs) */
     u32 packs_per_ms = (pps >= 1000U) ? (pps / 1000U) : 1U;
     while (target_packs > packs_per_ms) {
         u32 sp = (syncinterval <= 10U)
@@ -1104,7 +854,7 @@ static ATTR_COLD void kpm_upgrade_data_ep(struct kpm_zc_slot *slot, void *ep)
             : 0U;
         if (sp > KPM_ZC_SYNC_MAX_PACKS)
             sp = KPM_ZC_SYNC_MAX_PACKS;
-        if (target_packs + sp <= max_ev)
+        if (target_packs + sp <= 192U)
             break;
         target_packs -= packs_per_ms;
     }
@@ -1114,6 +864,14 @@ static ATTR_COLD void kpm_upgrade_data_ep(struct kpm_zc_slot *slot, void *ep)
         cap_frames = per_frames / 2ULL;
     u64 safe_packs64 = (cap_frames * (u64)pps) / (u64)rate;
     u32 zc_packs = (safe_packs64 < (u64)target_packs) ? (u32)safe_packs64 : target_packs;
+
+    /* Snap DATA packet count to exact syncinterval microframe multiple (e.g. 8 @ 1ms -> 120,
+     * 16 @ 2ms -> 112, 32 @ 4ms -> 96) for 1:1 DATA/SYNC frequency lockstep & 0 Hz beat notes */
+    if (syncinterval > datainterval && syncinterval <= 6U) {
+        u32 sync_step = 1U << (syncinterval - datainterval);
+        if (zc_packs >= sync_step * 2U)
+            zc_packs &= ~(sync_step - 1U);
+    }
 
     if (zc_packs <= stock_packs || orig_nurbs < KPM_ZC_DATA_NURBS)
         return;
@@ -1221,6 +979,8 @@ static ATTR_COLD void kpm_upgrade_sync_ep(struct kpm_zc_slot *slot, void *ep)
                 desc[k].status = 0;
             }
         }
+        slot->sync_fb_rem = 0U;
+        slot->sync_fb_cnt = 0U;
         slot->sync_pkt_len = (u8)sync_len;
         slot->sync_deep_active = 1U;
         return;
@@ -1230,7 +990,7 @@ static ATTR_COLD void kpm_upgrade_sync_ep(struct kpm_zc_slot *slot, void *ep)
     if (syncinterval > 10U)
         return;
 
-    /* Match active DATA URB microframe span (e.g. 320 uf = 40 ms -> 40 SYNC packs @ 1 ms) */
+    /* Match active DATA URB microframe span (e.g. 120 uf = 15 ms -> 15 SYNC packs @ 1 ms) */
     u32 data_di = (slot->data_ep != NULL)
         ? *(u32 *)((u8 *)slot->data_ep + g_off.ep_datainterval)
         : 0U;
@@ -1238,9 +998,8 @@ static ATTR_COLD void kpm_upgrade_sync_ep(struct kpm_zc_slot *slot, void *ep)
         data_di = 0U;
     u32 span_uf = (slot->zc_urb_packs > 0U) ? (slot->zc_urb_packs << data_di) : 120U;
     u32 sync_packs = span_uf >> syncinterval;
-    u32 max_sync_packs = (slot->erst_segs > 1U) ? KPM_ZC_SYNC_MAX_PACKS : 64U;
-    if (sync_packs > max_sync_packs)
-        sync_packs = max_sync_packs;
+    if (sync_packs > KPM_ZC_SYNC_MAX_PACKS)
+        sync_packs = KPM_ZC_SYNC_MAX_PACKS;
     if (sync_packs <= 1U) {
         slot->sync_nurbs = orig_nurbs;
         slot->sync_urb_packets = 1U;
@@ -1269,7 +1028,7 @@ static ATTR_COLD void kpm_upgrade_sync_ep(struct kpm_zc_slot *slot, void *ep)
         }
     }
 
-    /* Carve 2 x 640B coherent feedback buffers from the top 1280B of our kernel-only tail page */
+    /* Carve 2 x 256B coherent feedback buffers from the top 512B of our kernel-only tail page */
     size_t fb_base_off = slot->ring_alloc_bytes - (2UL * KPM_ZC_SYNC_SLICE_BYTES);
     for (u32 i = 0; i < KPM_ZC_SYNC_NURBS; i++) {
         u8 *ctx = urbs_base + (size_t)i * g_off.urb_ctx_size;
@@ -1386,8 +1145,8 @@ static ATTR_COLD int hook_snd_usb_pcm_prepare(void *substream)
 
     slot->zc_active = can_zc ? 1U : 0U;
     slot->submit_off = 0U;
-    slot->phase = 0U;
-    slot->sample_accum = 0U;
+    slot->sync_fb_rem = 0U;
+    slot->sync_fb_cnt = 0U;
     for (u32 i = 0; i < KPM_MAX_URBS; i++) {
         slot->urb_zc_bytes[i] = 0U;
         slot->urb_zc_frames[i] = 0U;
@@ -1834,8 +1593,6 @@ static ATTR_COLD long kpm_handle_zc_ioctl(void *substream, unsigned long arg)
                 flags |= KPM_ZC_FLAG_BEI_DEEP;
             if (slot->sync_deep_active)
                 flags |= KPM_ZC_FLAG_SYNC_DEEP;
-            if (slot->erst_segs > 1U)
-                flags |= KPM_ZC_FLAG_ERST_DEEP;
         }
         resp.flags               = flags;
         resp.par_attr            = slot->par_attr;
@@ -1867,27 +1624,20 @@ struct kpm_hook_entry {
     void *replace;
     void **backup;
     bool installed;
-    bool optional;
 };
 
 static struct kpm_hook_entry g_hooks[] = {
-    { &target_usb_free_urb,             (void *)hook_usb_free_urb,             (void **)&orig_usb_free_urb,             false, false },
-    { &target_usb_free_coherent,        (void *)hook_usb_free_coherent,        (void **)&orig_usb_free_coherent,        false, false },
-    { &target_snd_complete_urb,         (void *)hook_snd_complete_urb,         (void **)&orig_snd_complete_urb,         false, false },
-    { &target_retire_playback_urb,      (void *)hook_retire_playback_urb,      (void **)&orig_retire_playback_urb,      false, false },
-    { &target_prepare_playback_urb,     (void *)hook_prepare_playback_urb,     (void **)&orig_prepare_playback_urb,     false, false },
-    { &target_snd_usb_endpoint_start,   (void *)hook_snd_usb_endpoint_start,   (void **)&orig_snd_usb_endpoint_start,   false, false },
-    { &target_snd_usb_pcm_prepare,      (void *)hook_snd_usb_pcm_prepare,      (void **)&orig_snd_usb_pcm_prepare,      false, false },
-    { &target_snd_usb_pcm_close,        (void *)hook_snd_usb_pcm_close,        (void **)&orig_snd_usb_pcm_close,        false, false },
-    { &target_snd_pcm_lib_malloc_pages, (void *)hook_snd_pcm_lib_malloc_pages, (void **)&orig_snd_pcm_lib_malloc_pages, false, false },
-    { &target_snd_pcm_mmap,             (void *)hook_snd_pcm_mmap,             (void **)&orig_snd_pcm_mmap,             false, false },
-    { &target_snd_pcm_common_ioctl,     (void *)hook_snd_pcm_common_ioctl,     (void **)&orig_snd_pcm_common_ioctl,     false, false },
-    /* Optional multi-segment xHCI Event Ring hooks (armed according to g_off.xhci_erst_mode) */
-    { &target_xhci_mem_cleanup,         (void *)hook_xhci_mem_cleanup,         (void **)&orig_xhci_mem_cleanup,         false, true  },
-    { &target_xhci_update_erst_dequeue, (void *)hook_xhci_update_erst_dequeue, (void **)&orig_xhci_update_erst_dequeue, false, true  },
-    { &target_xhci_ring_alloc,          (void *)hook_xhci_ring_alloc,          (void **)&orig_xhci_ring_alloc,          false, true  },
-    { &target_xhci_mem_init,            (void *)hook_xhci_mem_init,            (void **)&orig_xhci_mem_init,            false, true  },
-    { &target_xhci_alloc_interrupter,   (void *)hook_xhci_alloc_interrupter,   (void **)&orig_xhci_alloc_interrupter,   false, true  },
+    { &target_usb_free_urb,             (void *)hook_usb_free_urb,             (void **)&orig_usb_free_urb,             false },
+    { &target_usb_free_coherent,        (void *)hook_usb_free_coherent,        (void **)&orig_usb_free_coherent,        false },
+    { &target_snd_complete_urb,         (void *)hook_snd_complete_urb,         (void **)&orig_snd_complete_urb,         false },
+    { &target_retire_playback_urb,      (void *)hook_retire_playback_urb,      (void **)&orig_retire_playback_urb,      false },
+    { &target_prepare_playback_urb,     (void *)hook_prepare_playback_urb,     (void **)&orig_prepare_playback_urb,     false },
+    { &target_snd_usb_endpoint_start,   (void *)hook_snd_usb_endpoint_start,   (void **)&orig_snd_usb_endpoint_start,   false },
+    { &target_snd_usb_pcm_prepare,      (void *)hook_snd_usb_pcm_prepare,      (void **)&orig_snd_usb_pcm_prepare,      false },
+    { &target_snd_usb_pcm_close,        (void *)hook_snd_usb_pcm_close,        (void **)&orig_snd_usb_pcm_close,        false },
+    { &target_snd_pcm_lib_malloc_pages, (void *)hook_snd_pcm_lib_malloc_pages, (void **)&orig_snd_pcm_lib_malloc_pages, false },
+    { &target_snd_pcm_mmap,             (void *)hook_snd_pcm_mmap,             (void **)&orig_snd_pcm_mmap,             false },
+    { &target_snd_pcm_common_ioctl,     (void *)hook_snd_pcm_common_ioctl,     (void **)&orig_snd_pcm_common_ioctl,     false },
 };
 
 static ATTR_COLD void kpm_uninstall_all_hooks(void)
@@ -2006,12 +1756,6 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
     cfi_snd_usb_pcm_prepare         = (uintptr_t)g_kallsyms_lookup("snd_usb_pcm_prepare.cfi_jt");
     cfi_snd_usb_pcm_close           = (uintptr_t)g_kallsyms_lookup("snd_usb_pcm_close.cfi_jt");
 
-    target_xhci_mem_init            = kpm_lookup_sym("xhci_mem_init");
-    target_xhci_mem_cleanup         = kpm_lookup_sym("xhci_mem_cleanup");
-    target_xhci_ring_alloc          = kpm_lookup_sym("xhci_ring_alloc");
-    target_xhci_update_erst_dequeue = kpm_lookup_sym("xhci_update_erst_dequeue");
-    target_xhci_alloc_interrupter   = kpm_lookup_sym("xhci_alloc_interrupter");
-
     struct kpm_scan_inputs scan_in = {
         .snd_pcm_mmap               = (const u32 *)target_snd_pcm_mmap,
         .snd_pcm_mmap_data          = (const u32 *)kpm_lookup_sym("snd_pcm_mmap_data"),
@@ -2029,11 +1773,6 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
         .retire_playback_urb        = (const u32 *)target_retire_playback_urb,
         .snd_usb_endpoint_set_params = (const u32 *)kpm_lookup_sym("snd_usb_endpoint_set_params"),
         .snd_complete_urb           = (const u32 *)target_snd_complete_urb,
-        .xhci_mem_init              = (const u32 *)target_xhci_mem_init,
-        .xhci_mem_cleanup           = (const u32 *)target_xhci_mem_cleanup,
-        .xhci_ring_alloc            = (const u32 *)target_xhci_ring_alloc,
-        .xhci_update_erst_dequeue   = (const u32 *)target_xhci_update_erst_dequeue,
-        .xhci_alloc_interrupter     = (const u32 *)target_xhci_alloc_interrupter,
     };
 
     if (!target_snd_usb_pcm_close || !target_snd_usb_endpoint_start)
@@ -2054,24 +1793,8 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
     body_snd_usb_pcm_prepare = kpm_unwrap_cfi_branch((uintptr_t)target_snd_usb_pcm_prepare);
     body_snd_usb_pcm_close   = kpm_unwrap_cfi_branch((uintptr_t)target_snd_usb_pcm_close);
 
-    /* Arm only the xHCI hooks matching the verified kernel ERST mode */
-    if (g_off.xhci_erst_mode == 1U) {
-        target_xhci_alloc_interrupter = NULL;
-    } else if (g_off.xhci_erst_mode == 2U) {
-        target_xhci_mem_init = NULL;
-        target_xhci_ring_alloc = NULL;
-        target_xhci_update_erst_dequeue = NULL;
-    } else {
-        target_xhci_mem_cleanup = NULL;
-        target_xhci_mem_init = NULL;
-        target_xhci_ring_alloc = NULL;
-        target_xhci_update_erst_dequeue = NULL;
-        target_xhci_alloc_interrupter = NULL;
-    }
-
     /* 3. Preallocate persistent Zero-UAF STATUS_NEW / CONTROL_NEW pages for all slots */
     kpm_memzero(g_slots, sizeof(g_slots));
-    kpm_memzero(g_xhci_hosts, sizeof(g_xhci_hosts));
     g_shared_pages_bytes = (size_t)KPM_MAX_SLOTS * 2UL * (size_t)g_off.page_size;
     g_shared_pages_base = fn_alloc_pages_exact(g_shared_pages_bytes, GFP_KERNEL_VAL | __GFP_ZERO_VAL);
     if (!g_shared_pages_base)
@@ -2095,21 +1818,8 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
 
     /* 4. Install EL1 inline hooks transactionally */
     for (size_t i = 0; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++) {
-        if (g_hooks[i].optional && *g_hooks[i].target == NULL)
-            continue;
         hook_err_t herr = hook(*g_hooks[i].target, g_hooks[i].replace, g_hooks[i].backup);
         if (herr != HOOK_NO_ERR) {
-            if (g_hooks[i].optional) {
-                /* Fail-open to 15 ms BEI if any optional xHCI hook cannot attach */
-                for (size_t j = 0; j < sizeof(g_hooks) / sizeof(g_hooks[0]); j++) {
-                    if (g_hooks[j].optional && g_hooks[j].installed && *g_hooks[j].target) {
-                        unhook(*g_hooks[j].target);
-                        g_hooks[j].installed = false;
-                    }
-                }
-                g_off.xhci_erst_mode = 0U;
-                break;
-            }
             kpm_uninstall_all_hooks();
             fn_free_pages_exact(g_shared_pages_base, g_shared_pages_bytes);
             g_shared_pages_base = NULL;
@@ -2137,7 +1847,7 @@ static ATTR_COLD long usb_audio_zc_ctl0(const char *ctl_args, char *out_msg, int
                 v = v * 10U + (u32)(*p - '0');
                 p++;
             }
-            if (v >= 6U && v <= KPM_ZC_MAX_TARGET_MS)
+            if (v >= KPM_ZC_MIN_TARGET_MS && v <= KPM_ZC_MAX_TARGET_MS)
                 WRITE_ONCE(g_target_ms_override, v);
         }
     }
@@ -2145,16 +1855,12 @@ static ATTR_COLD long usb_audio_zc_ctl0(const char *ctl_args, char *out_msg, int
     char msg[384];
     struct kpm_sbuf sb = { .buf = msg, .cap = sizeof(msg), .len = 0 };
 
-    sbuf_puts(&sb, "usb_audio_zc v1.1.0: ready=");
+    sbuf_puts(&sb, "usb_audio_zc v1.2.0: ready=");
     sbuf_putu(&sb, READ_ONCE(g_ready));
     sbuf_puts(&sb, " active=");
     sbuf_putu(&sb, READ_ONCE(g_active_slots));
     sbuf_puts(&sb, " page=");
     sbuf_putu(&sb, g_off.page_size);
-    sbuf_puts(&sb, " erst_mode=");
-    sbuf_putu(&sb, g_off.xhci_erst_mode);
-    sbuf_puts(&sb, " erst_segs=");
-    sbuf_putu(&sb, READ_ONCE(g_max_erst_segs_seen));
     sbuf_puts(&sb, " target_ms=");
     u32 ov_ms = READ_ONCE(g_target_ms_override);
     if (ov_ms == 0U)
@@ -2172,8 +1878,6 @@ static ATTR_COLD long usb_audio_zc_ctl0(const char *ctl_args, char *out_msg, int
             sbuf_putu(&sb, g_slots[i].is_hw_coherent);
             sbuf_puts(&sb, " attr=");
             sbuf_putx(&sb, g_slots[i].par_attr);
-            sbuf_puts(&sb, " erst=");
-            sbuf_putu(&sb, g_slots[i].erst_segs);
             sbuf_puts(&sb, " ms=");
             sbuf_putu(&sb, g_slots[i].target_ms_used);
             sbuf_puts(&sb, " data=");
@@ -2200,7 +1904,7 @@ static ATTR_COLD long usb_audio_zc_ctl0(const char *ctl_args, char *out_msg, int
 static ATTR_COLD long usb_audio_zc_exit(void *reserved)
 {
     (void)reserved;
-    if (READ_ONCE(g_active_slots) != 0U || kpm_has_live_5x_erst_hosts())
+    if (READ_ONCE(g_active_slots) != 0U)
         return -EBUSY;
 
     WRITE_ONCE(g_ready, 0U);
