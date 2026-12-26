@@ -29,7 +29,7 @@ Stock Linux `snd-usb-audio` + `xhci-hcd` on Android GKI introduces three kernel 
   * **`44.1 – 96 kHz`:** `15.0 ms` (`2 × 120` DATA packets, `66.67 Hz` DATA + `66.67 Hz` SYNC = **`133.33 IRQ/s` total**), keeping single-crystal Fractional-PLL USB bridges (e.g. ComTrue CT7601, Savitech SA9312) strictly inside their static-PLL zero-jitter SRAM FIFO deadband.
   * **`176.4 – 192 kHz`:** `12.0 ms` (`2 × 96` DATA packets = **`166.67 IRQ/s`**), matching 2× faster DAC SRAM FIFO drain.
   * **`352.8 – 768 kHz`:** `10.0 ms` (`2 × 80` DATA packets = **`200.00 IRQ/s`**), matching 4×–8× faster DAC SRAM FIFO drain.
-  * **1:1 `syncinterval` Lockstep & Telescoping Boxcar Integrator:** Snaps `DATA` microframe span to an exact integer multiple of `1 << syncinterval` (`0 Hz` VBUS beat-frequency intermodulation across `0.25–4 ms` `bRefresh` DACs) and integrates **all** coalesced feedback packets with sub-LSB remainder carry—canceling USB 2.0 SOF edge jitter (`δ_N − δ_0`) and `44.1 kHz` `.2`-LSB (`0x58333.33..`) decimation aliasing to exact zero (`0.000`-bit cumulative drift).
+  * **1:1 `syncinterval` Lockstep & Glitch-Immune Telescoping Integrator:** Snaps `DATA` microframe span to an exact integer multiple of `1 << syncinterval` (`0 Hz` VBUS beat-frequency intermodulation across `0.25–8 ms` `bRefresh` DACs) and integrates **all** coalesced feedback packets around a branchless `median-of-3` outlier-immune reference with sub-LSB remainder carry—rejecting single-packet USB/Tenor spikes even on the final slot while canceling USB 2.0 SOF edge jitter (`δ_N − δ_0`) and `44.1 kHz` `.2`-LSB (`0x58333.33..`) decimation aliasing to exact zero (`0.000`-bit cumulative drift).
 
 ---
 
@@ -119,7 +119,7 @@ Userspace players (such as [`nlplayer-engine`](https://github.com/ortom-io/nlpla
    ```
    When armed, `hw_params` automatically allocates a coherent `SNDRV_DMA_TYPE_DEV` ring + tail page, mapped into userspace via normal `SNDRV_PCM_MMAP_OFFSET_DATA`.
 2. **After `SNDRV_PCM_IOCTL_PREPARE` (`KPM_ZC_OP_QUERY`):**
-   Queries `zc.flags` (`KPM_ZC_FLAG_ACTIVE`, `KPM_ZC_FLAG_COHERENT`, `KPM_ZC_FLAG_MMAP_SYNC`, `KPM_ZC_FLAG_BEI_DEEP`, `KPM_ZC_FLAG_SYNC_DEEP`, `KPM_ZC_FLAG_ERST_DEEP`) along with `zc.queue_frames` and `zc.rewind_guard_frames` (`3 × URB` DMA safety horizon for `SNDRV_PCM_IOCTL_REWIND` / fade-out).
+   Queries `zc.flags` (`KPM_ZC_FLAG_ACTIVE`, `KPM_ZC_FLAG_COHERENT`, `KPM_ZC_FLAG_MMAP_SYNC`, `KPM_ZC_FLAG_BEI_DEEP`, `KPM_ZC_FLAG_SYNC_DEEP`) along with `zc.queue_frames` and `zc.rewind_guard_frames` (`3 × URB` DMA safety horizon for `SNDRV_PCM_IOCTL_REWIND` / fade-out).
 
 ---
 

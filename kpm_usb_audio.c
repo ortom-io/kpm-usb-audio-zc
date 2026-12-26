@@ -30,7 +30,7 @@
 #include "kpm_usb_audio_uapi.h"
 
 KPM_NAME("usb_audio_zc");
-KPM_VERSION("1.2.0");
+KPM_VERSION("1.2.1");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("NLPlayer");
 KPM_DESCRIPTION("Hardware Zero-Copy USB Audio, Lock-Free Mmap Sync & Telescoping BEI");
@@ -535,6 +535,19 @@ static ATTR_HOT void hook_retire_playback_urb(void *subs, void *urb)
         fn_snd_pcm_period_elapsed(slot->substream);
 }
 
+/* Branchless 3-element median (compiles to 6 ARM64 cmp/csel instructions) */
+static ATTR_INLINE u32 kpm_median3_u32(u32 a, u32 b, u32 c)
+{
+    if (a > b) {
+        u32 t = a;
+        a = b;
+        b = t;
+    }
+    if (b > c)
+        b = c;
+    return (a > b) ? a : b;
+}
+
 /*
  * Hook 3: snd_complete_urb — Bulletproof DMA address restoration & Telescoping SYNC integrator.
  *   1. Restores urb->transfer_dma = orig_urb_dma[idx] BEFORE orig_snd_complete_urb runs,
@@ -586,25 +599,40 @@ static ATTR_HOT void hook_snd_complete_urb(void *urb)
                             s32 fresh = -1;
                             u32 ref_len = 0U;
                             u32 mask = 0x0fffffffU;
-                            u32 f_ref = 0U;
+                            u32 c0 = 0U, c1 = 0U, c2 = 0U;
+                            u32 cand_n = 0U;
                             for (s32 k = (s32)urb_npacks - 1; k >= 0; k--) {
                                 u32 alen = desc[k].actual_length;
                                 if (desc[k].status == 0 && alen >= 3U) {
                                     u32 m = (alen == 3U) ? 0x00ffffffU : 0x0fffffffU;
                                     u32 fk = (*(const u32 *)(tbuf + ((u32)k * 4U))) & m;
                                     if (fk != 0U) {
-                                        fresh = k;
-                                        ref_len = alen;
-                                        mask = m;
-                                        f_ref = fk;
-                                        break;
+                                        if (cand_n == 0U) {
+                                            fresh = k;
+                                            ref_len = alen;
+                                            mask = m;
+                                            c0 = fk;
+                                            cand_n = 1U;
+                                        } else if (alen == ref_len) {
+                                            if (cand_n == 1U) {
+                                                c1 = fk;
+                                                cand_n = 2U;
+                                            } else {
+                                                c2 = fk;
+                                                cand_n = 3U;
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
                             }
                             if (likely(fresh >= 0)) {
-                                /* Error-diffused telescoping boxcar integration of all valid
-                                 * feedback packets in the URB: cancels USB 2.0 SOF edge jitter
-                                 * and conserves exact fractional sample rate with 0-bit drift. */
+                                /* Median-of-3 outlier-immune reference + error-diffused telescoping
+                                 * boxcar integration: rejects single-packet spikes even on the final
+                                 * packet, cancels SOF edge jitter, and conserves 0-bit phase drift. */
+                                u32 f_ref = (cand_n == 3U)
+                                    ? kpm_median3_u32(c0, c1, c2)
+                                    : c0;
                                 u32 tol = (f_ref >> 5) + 4U;
                                 u64 sum = 0ULL;
                                 u32 cnt = 0U;
@@ -866,10 +894,10 @@ static ATTR_COLD void kpm_upgrade_data_ep(struct kpm_zc_slot *slot, void *ep)
     u32 zc_packs = (safe_packs64 < (u64)target_packs) ? (u32)safe_packs64 : target_packs;
 
     /* Snap DATA packet count to exact syncinterval microframe multiple (e.g. 8 @ 1ms -> 120,
-     * 16 @ 2ms -> 112, 32 @ 4ms -> 96) for 1:1 DATA/SYNC frequency lockstep & 0 Hz beat notes */
-    if (syncinterval > datainterval && syncinterval <= 6U) {
+     * 16 @ 2ms -> 112, 32 @ 4ms -> 96, 64 @ 8ms -> 64) for 1:1 DATA/SYNC lockstep & 0 Hz beat */
+    if (syncinterval > datainterval && syncinterval <= 7U) {
         u32 sync_step = 1U << (syncinterval - datainterval);
-        if (zc_packs >= sync_step * 2U)
+        if (zc_packs >= sync_step)
             zc_packs &= ~(sync_step - 1U);
     }
 
@@ -1855,7 +1883,7 @@ static ATTR_COLD long usb_audio_zc_ctl0(const char *ctl_args, char *out_msg, int
     char msg[384];
     struct kpm_sbuf sb = { .buf = msg, .cap = sizeof(msg), .len = 0 };
 
-    sbuf_puts(&sb, "usb_audio_zc v1.2.0: ready=");
+    sbuf_puts(&sb, "usb_audio_zc v1.2.1: ready=");
     sbuf_putu(&sb, READ_ONCE(g_ready));
     sbuf_puts(&sb, " active=");
     sbuf_putu(&sb, READ_ONCE(g_active_slots));

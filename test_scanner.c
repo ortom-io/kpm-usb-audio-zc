@@ -675,12 +675,21 @@ static int verify_telescoping_sync_and_lockstep_sim(void)
 
         fb_batch[ms % SYNC_PACKS] = fk;
         if ((ms % SYNC_PACKS) == (SYNC_PACKS - 1U)) {
-            /* Inject one Tenor 8802 +0x10000 outlier at ms=30007 to verify outlier guard */
-            u32 saved = fb_batch[7];
+            /* Inject Tenor/EMI outlier BOTH mid-URB (ms=30014, k=7) AND on the final packet
+             * (ms=45014, k=SYNC_PACKS-1) to verify median-of-3 anchor immunity! */
+            u32 saved_mid = fb_batch[7];
+            u32 saved_end = fb_batch[SYNC_PACKS - 1U];
             if (ms == 30014U)
                 fb_batch[7] += 0x10000U;
+            if (ms == 45014U)
+                fb_batch[SYNC_PACKS - 1U] += 0x74cdU; /* +8.3% spike inside stock [-12.5%, +50%] */
 
-            u32 f_ref = fb_batch[SYNC_PACKS - 1U];
+            u32 a = fb_batch[SYNC_PACKS - 1U];
+            u32 b = fb_batch[SYNC_PACKS - 2U];
+            u32 c = fb_batch[SYNC_PACKS - 3U];
+            if (a > b) { u32 t = a; a = b; b = t; }
+            if (b > c) b = c;
+            u32 f_ref = (a > b) ? a : b;
             u32 tol = (f_ref >> 5) + 4U;
             u64 sum = 0ULL;
             u32 cnt = 0U;
@@ -692,13 +701,14 @@ static int verify_telescoping_sync_and_lockstep_sim(void)
                     cnt++;
                 }
             }
-            if (ms == 30014U) {
+            if (ms == 30014U || ms == 45014U) {
                 if (cnt != SYNC_PACKS - 1U) {
-                    fprintf(stderr, "FAIL [telescoping]: Tenor outlier not rejected (cnt=%u)\n", cnt);
+                    fprintf(stderr, "FAIL [telescoping]: outlier at ms=%u not rejected (cnt=%u)\n",
+                            ms, cnt);
                     return 1;
                 }
                 /* Restore clean sum check for conservation test after verifying rejection */
-                sum += (u64)saved;
+                sum += (u64)((ms == 30014U) ? saved_mid : saved_end);
                 cnt = SYNC_PACKS;
             }
 
@@ -725,12 +735,12 @@ static int verify_telescoping_sync_and_lockstep_sim(void)
         return 1;
     }
 
-    /* Verify 1:1 DATA/SYNC microframe lockstep snapping across syncinterval 1..5 */
-    const u32 exp_packs[6] = { 120U, 120U, 120U, 120U, 112U, 96U };
-    for (u32 si = 1U; si <= 5U; si++) {
+    /* Verify 1:1 DATA/SYNC microframe lockstep snapping across syncinterval 1..6 */
+    const u32 exp_packs[7] = { 120U, 120U, 120U, 120U, 112U, 96U, 64U };
+    for (u32 si = 1U; si <= 6U; si++) {
         u32 p = 120U;
         u32 step = 1U << si;
-        if (p >= step * 2U)
+        if (p >= step)
             p &= ~(step - 1U);
         u32 sp = p >> si;
         if (p != exp_packs[si] || (sp << si) != p || (p + sp) > 192U) {
