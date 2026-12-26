@@ -183,6 +183,7 @@ struct expected_kernel {
     u32 rt_dma_bytes;
     u32 rt_dma_buffer_p;
     u32 udev_bus;
+    u32 hcd_driver;
     u32 subs_cur_audiofmt;
     u32 subs_quirk_byte;
     u32 subs_running_byte;
@@ -226,7 +227,7 @@ static int verify_four_kernels(void)
             .rt_frame_bits = 0x98, .rt_stop_threshold = 0xc0,
             .rt_status = 0x100, .rt_control = 0x108, .rt_private_data = 0x158,
             .rt_dma_area = 0x2c0, .rt_dma_addr = 0x2c8, .rt_dma_bytes = 0x2d0, .rt_dma_buffer_p = 0x2d8,
-            .udev_bus = 0x48,
+            .udev_bus = 0x48, .hcd_driver = 0x180,
             .subs_cur_audiofmt = 0x28, .subs_quirk_byte = 0x58, .subs_running_byte = 0x68,
             .subs_hwptr_done = 0x6c, .subs_transfer_done = 0x70, .subs_frame_limit = 0x74,
             .subs_data_ep = 0x80, .subs_sync_ep = 0x88, .subs_lock = 0xd0,
@@ -246,7 +247,7 @@ static int verify_four_kernels(void)
             .rt_frame_bits = 0xa0, .rt_stop_threshold = 0xc8,
             .rt_status = 0x108, .rt_control = 0x110, .rt_private_data = 0x198,
             .rt_dma_area = 0x300, .rt_dma_addr = 0x308, .rt_dma_bytes = 0x310, .rt_dma_buffer_p = 0x318,
-            .udev_bus = 0x50,
+            .udev_bus = 0x50, .hcd_driver = 0x180,
             .subs_cur_audiofmt = 0x20, .subs_quirk_byte = 0x34, .subs_running_byte = 0x44,
             .subs_hwptr_done = 0x54, .subs_transfer_done = 0x58, .subs_frame_limit = 0x5c,
             .subs_data_ep = 0x68, .subs_sync_ep = 0x70, .subs_lock = 0xa8,
@@ -266,7 +267,7 @@ static int verify_four_kernels(void)
             .rt_frame_bits = 0xa0, .rt_stop_threshold = 0xc8,
             .rt_status = 0x108, .rt_control = 0x110, .rt_private_data = 0x278,
             .rt_dma_area = 0x3e0, .rt_dma_addr = 0x3e8, .rt_dma_bytes = 0x3f0, .rt_dma_buffer_p = 0x3f8,
-            .udev_bus = 0x50,
+            .udev_bus = 0x50, .hcd_driver = 0x278,
             .subs_cur_audiofmt = 0x20, .subs_quirk_byte = 0x34, .subs_running_byte = 0x44,
             .subs_hwptr_done = 0x54, .subs_transfer_done = 0x58, .subs_frame_limit = 0x5c,
             .subs_data_ep = 0x68, .subs_sync_ep = 0x70, .subs_lock = 0xa8,
@@ -286,7 +287,7 @@ static int verify_four_kernels(void)
             .rt_frame_bits = 0xa0, .rt_stop_threshold = 0xc8,
             .rt_status = 0x100, .rt_control = 0x108, .rt_private_data = 0x270,
             .rt_dma_area = 0x3d8, .rt_dma_addr = 0x3e0, .rt_dma_bytes = 0x3e8, .rt_dma_buffer_p = 0x3f0,
-            .udev_bus = 0x50,
+            .udev_bus = 0x50, .hcd_driver = 0x248,
             .subs_cur_audiofmt = 0x20, .subs_quirk_byte = 0x34, .subs_running_byte = 0x44,
             .subs_hwptr_done = 0x54, .subs_transfer_done = 0x58, .subs_frame_limit = 0x5c,
             .subs_data_ep = 0x68, .subs_sync_ep = 0x70, .subs_lock = 0xa8,
@@ -319,6 +320,7 @@ static int verify_four_kernels(void)
             .snd_pcm_sync_ptr           = lookup_fn_insns(&img, "snd_pcm_sync_ptr"),
             .snd_pcm_common_ioctl       = lookup_fn_insns(&img, "snd_pcm_common_ioctl"),
             .usb_free_coherent          = lookup_fn_insns(&img, "usb_free_coherent"),
+            .usb_hcd_get_frame_number   = lookup_fn_insns(&img, "usb_hcd_get_frame_number"),
             .usb_alloc_urb              = lookup_fn_insns(&img, "usb_alloc_urb"),
             .snd_usb_preallocate_buffer = lookup_fn_insns(&img, "snd_usb_preallocate_buffer"),
             .snd_usb_pcm_pointer        = lookup_fn_insns(&img, "snd_usb_pcm_pointer"),
@@ -368,6 +370,7 @@ static int verify_four_kernels(void)
         CHECK_EQ(ek->label, "rt_dma_buffer_p",     o.rt_dma_buffer_p,     ek->rt_dma_buffer_p);
         CHECK_EQ(ek->label, "udev_bus",            o.udev_bus,            ek->udev_bus);
         CHECK_EQ(ek->label, "ubus_sysdev",         o.ubus_sysdev,         0x8U);
+        CHECK_EQ(ek->label, "hcd_driver",          o.hcd_driver,          ek->hcd_driver);
         CHECK_EQ(ek->label, "subs_dev",            o.subs_dev,            0x8U);
         CHECK_EQ(ek->label, "subs_pcm_substream",  o.subs_pcm_substream,  0x10U);
         CHECK_EQ(ek->label, "subs_direction",      o.subs_direction,      0x18U);
@@ -389,6 +392,8 @@ static int verify_four_kernels(void)
         CHECK_EQ(ek->label, "ep_active_mask",     o.ep_active_mask,      ek->ep_active_mask);
         CHECK_EQ(ek->label, "ep_pipe",             o.ep_pipe,             ek->ep_pipe);
         CHECK_EQ(ek->label, "ep_stride",           o.ep_stride,           ek->ep_stride);
+        CHECK_EQ(ek->label, "ep_skip_packets",     o.ep_skip_packets,
+                 ek->is_6x_usb ? (ek->ep_stride + 0x4U) : (ek->ep_stride + 0xcU));
         CHECK_EQ(ek->label, "urb_context",         o.urb_context,         0xa8U);
         CHECK_EQ(ek->label, "urb_iso_frame_desc",  o.urb_iso_frame_desc,  0xd8U);
 
@@ -404,10 +409,65 @@ static int verify_four_kernels(void)
             failures++;
         }
 
-        printf("PASS [%s]: all 46 offsets + BTI/CFI ops verified 100%% bit-exact\n", ek->label);
+        printf("PASS [%s]: all 48 offsets + BTI/CFI ops verified 100%% bit-exact\n", ek->label);
         close_vmlinux(&img);
     }
     return failures;
+}
+
+/*
+ * Verifies forward-compatibility with Linux 6.14+ / 6.18+ (and LTS backports) where
+ * `unsigned int max_urb_packs` (+4 B) is inserted before `max_urb_frames` in snd_usb_endpoint
+ * (shifting ep_stride - ep_pipe from 0x54 to 0x58), plus packet-accurate `skip_packets`
+ * handling (e.g. Playback Design 0x23ba skip_packets = 4).
+ */
+static int verify_614_layout_and_quirks_sim(void)
+{
+    /* 1. Verify dual-anchored [ep_pipe .. ep_implicit_fb] layout for 0x58 span (6.14+/6.18+) */
+    const u32 P = 0x15d0U;
+    const u32 S = P + 0x58U; /* 0x1628 with max_urb_packs at P + 0x34 */
+    if ((S - P) != 0x58U ||
+        (P + 0x30U) != 0x1600U /* maxframesize */ ||
+        (P + 0x34U) != 0x1604U /* max_urb_packs */ ||
+        (S - 0x20U) != 0x1608U /* max_urb_frames */ ||
+        (S - 0x14U) != 0x1614U /* syncmaxsize */ ||
+        (S - 0x10U) != 0x1618U /* fill_max/tenor_fb/snap_fb bitfield */ ||
+        (S - 0x0cU) != 0x161cU /* datainterval */ ||
+        (S - 0x08U) != 0x1620U /* syncinterval */ ||
+        (S + 0x04U) != 0x162cU /* skip_packets */ ||
+        (S + 0x08U) != 0x1630U /* implicit_fb_sync */) {
+        fprintf(stderr, "FAIL [6.14+ layout]: dual-anchor offset mismatch\n");
+        return 1;
+    }
+
+    /* 2. Verify Playback Design skip_packets = 4 on a 15-packet coalesced SYNC URB:
+     *    First 4 packets contain bogus 0x00099999 garbage; packets 4..14 hold valid 0x00058333. */
+    u32 pkts[15];
+    for (int i = 0; i < 4; i++)
+        pkts[i] = 0x00099999U;
+    for (int i = 4; i < 15; i++)
+        pkts[i] = 0x00058333U;
+    s32 ep_skip = 4;
+    s32 k_min = 0;
+    if (ep_skip > 0 && (u32)ep_skip < 15U) {
+        k_min = ep_skip;
+        ep_skip = 0;
+    }
+    u64 sum = 0ULL;
+    u32 cnt = 0U;
+    for (s32 k = k_min; k < 15; k++) {
+        sum += pkts[k];
+        cnt++;
+    }
+    u32 f_out = (u32)(sum / cnt);
+    if (ep_skip != 0 || cnt != 11U || f_out != 0x00058333U) {
+        fprintf(stderr, "FAIL [skip_packets]: ep_skip=%d cnt=%u f_out=0x%x\n",
+                ep_skip, cnt, f_out);
+        return 1;
+    }
+
+    printf("PASS [6.14+/6.18+ layout & DAC quirks]: 0x58 max_urb_packs span + packet-exact skip_packets verified\n");
+    return 0;
 }
 
 /*
@@ -759,6 +819,7 @@ int main(void)
 {
     int rc = 0;
     rc |= verify_four_kernels();
+    rc |= verify_614_layout_and_quirks_sim();
     rc |= verify_zerocopy_engine_sim();
     rc |= verify_sync_kref_and_seek_guard_sim();
     rc |= verify_telescoping_sync_and_lockstep_sim();

@@ -30,7 +30,7 @@
 #include "kpm_usb_audio_uapi.h"
 
 KPM_NAME("usb_audio_zc");
-KPM_VERSION("1.2.1");
+KPM_VERSION("1.2.2");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("NLPlayer");
 KPM_DESCRIPTION("Hardware Zero-Copy USB Audio, Lock-Free Mmap Sync & Telescoping BEI");
@@ -113,7 +113,7 @@ static ATTR_INLINE bool kpm_translate_el1_va(const void *va, u32 page_shift,
     if (unlikely(par & 1ULL))
         return false;
     u64 page_mask = (1ULL << page_shift) - 1ULL;
-    u64 pa = (par & 0x0000fffffffff000ULL) | (addr & page_mask);
+    u64 pa = (par & 0x000ffffffffff000ULL) | (addr & page_mask);
     if (out_pfn)
         *out_pfn = pa >> page_shift;
     if (out_attr)
@@ -195,7 +195,7 @@ struct ATTR_ALIGNED(64) kpm_zc_slot {
     /* --- Cache line 2+: URB DMA restoration & persistent mmap pages --- */
     u32 rewind_guard_frames;
     u8 target_ms_used;
-    u8 pad0;
+    u8 is_xhci;                     /* Verified xHCI HCD ("xhci*") for hardware TRB_BEI */
     u16 pad1;
     size_t ring_alloc_bytes;
     void *sysdev;
@@ -379,6 +379,8 @@ static ATTR_HOT int hook_prepare_playback_urb(void *subs, void *urb, unsigned lo
     void *lock_ptr = (u8 *)subs + g_off.subs_lock;
     unsigned long irq_flags = fn_raw_spin_lock_irqsave(lock_ptr);
 
+    u8 *ring_va = slot->ring_vaddr;
+    *(void **)((u8 *)urb + g_off.urb_transfer_buffer) = ring_va;
     *(dma_addr_t *)((u8 *)urb + g_off.urb_transfer_dma) = slot->ring_dma;
 
     const u32 stride = slot->stride;
@@ -405,7 +407,6 @@ static ATTR_HOT int hook_prepare_playback_urb(void *subs, void *urb, unsigned lo
     u32 total_frames = 0U;
     u32 total_bytes = 0U;
     bool did_splice = false;
-    u8 *ring_va = slot->ring_vaddr;
     struct usb_iso_pkt_desc *__restrict__ desc =
         (struct usb_iso_pkt_desc *)((u8 *)urb + g_off.urb_iso_frame_desc);
     const u32 *ctx_pkt_sizes = (const u32 *)((const u8 *)ctx + g_off.ctx_packet_size);
@@ -415,7 +416,7 @@ static ATTR_HOT int hook_prepare_playback_urb(void *subs, void *urb, unsigned lo
 
     for (u32 i = 0; i < loop_packs; i++) {
         u32 counts;
-        if (unlikely(implicit_fb)) {
+        if (unlikely(implicit_fb) && likely(ctx_pkt_sizes[i] != 0U)) {
             counts = ctx_pkt_sizes[i];
             if (counts > maxframes)
                 counts = maxframes;
@@ -571,8 +572,12 @@ static ATTR_HOT void hook_snd_complete_urb(void *urb)
                         continue;
 
                     if (ep == slot->data_ep) {
-                        if (slot->orig_urb_dma[idx] != 0ULL)
+                        if (slot->orig_urb_buf[idx] != NULL) {
+                            *(void **)((u8 *)urb + g_off.urb_transfer_buffer) = slot->orig_urb_buf[idx];
                             *(dma_addr_t *)((u8 *)urb + g_off.urb_transfer_dma) = slot->orig_urb_dma[idx];
+                        } else if (slot->orig_urb_dma[idx] != 0ULL) {
+                            *(dma_addr_t *)((u8 *)urb + g_off.urb_transfer_dma) = slot->orig_urb_dma[idx];
+                        }
                         s32 st = *(s32 *)((u8 *)urb + g_off.urb_status);
                         if (unlikely(st == -ENOENT || st == -ECONNRESET ||
                                      st == -ESHUTDOWN || st == -ENODEV)) {
@@ -593,6 +598,25 @@ static ATTR_HOT void hook_snd_complete_urb(void *urb)
                             u32 urb_npacks = *(u32 *)((u8 *)urb + g_off.urb_number_of_packets);
                             if (unlikely(urb_npacks > KPM_ZC_SYNC_MAX_PACKS))
                                 urb_npacks = KPM_ZC_SYNC_MAX_PACKS;
+
+                            /* Packet-accurate skip_packets quirk handling (e.g. Playback Design 0x23ba
+                             * sets skip_packets = 4): skip exact startup packets without delaying 60 ms */
+                            s32 k_min = 0;
+                            if (g_off.ep_skip_packets != KPM_OFF_INVALID) {
+                                s32 skip = *(s32 *)((u8 *)ep + g_off.ep_skip_packets);
+                                if (unlikely(skip > 0)) {
+                                    if ((u32)skip >= urb_npacks) {
+                                        *(s32 *)((u8 *)ep + g_off.ep_skip_packets) =
+                                            skip - (s32)(urb_npacks - 1U);
+                                        slot->sync_fb_rem = 0U;
+                                        slot->sync_fb_cnt = 0U;
+                                        break;
+                                    }
+                                    *(s32 *)((u8 *)ep + g_off.ep_skip_packets) = 0;
+                                    k_min = skip;
+                                }
+                            }
+
                             struct usb_iso_pkt_desc *desc =
                                 (struct usb_iso_pkt_desc *)((u8 *)urb + g_off.urb_iso_frame_desc);
                             u8 *tbuf = *(u8 **)((u8 *)urb + g_off.urb_transfer_buffer);
@@ -601,7 +625,7 @@ static ATTR_HOT void hook_snd_complete_urb(void *urb)
                             u32 mask = 0x0fffffffU;
                             u32 c0 = 0U, c1 = 0U, c2 = 0U;
                             u32 cand_n = 0U;
-                            for (s32 k = (s32)urb_npacks - 1; k >= 0; k--) {
+                            for (s32 k = (s32)urb_npacks - 1; k >= k_min; k--) {
                                 u32 alen = desc[k].actual_length;
                                 if (desc[k].status == 0 && alen >= 3U) {
                                     u32 m = (alen == 3U) ? 0x00ffffffU : 0x0fffffffU;
@@ -626,7 +650,7 @@ static ATTR_HOT void hook_snd_complete_urb(void *urb)
                                     }
                                 }
                             }
-                            if (likely(fresh >= 0)) {
+                            if (likely(fresh >= k_min)) {
                                 /* Median-of-3 outlier-immune reference + error-diffused telescoping
                                  * boxcar integration: rejects single-packet spikes even on the final
                                  * packet, cancels SOF edge jitter, and conserves 0-bit phase drift. */
@@ -636,7 +660,7 @@ static ATTR_HOT void hook_snd_complete_urb(void *urb)
                                 u32 tol = (f_ref >> 5) + 4U;
                                 u64 sum = 0ULL;
                                 u32 cnt = 0U;
-                                for (s32 k = 0; k <= fresh; k++) {
+                                for (s32 k = k_min; k <= fresh; k++) {
                                     if (desc[k].status == 0 && desc[k].actual_length == ref_len) {
                                         u32 fk = (*(const u32 *)(tbuf + ((u32)k * 4U))) & mask;
                                         if (fk != 0U) {
@@ -808,8 +832,10 @@ static ATTR_COLD void kpm_upgrade_data_ep(struct kpm_zc_slot *slot, void *ep)
         for (u32 i = 0; i < orig_nurbs; i++) {
             u8 *ctx = urbs_base + (size_t)i * g_off.urb_ctx_size;
             void *u = *(void **)(ctx + g_off.ctx_urb);
-            if (u && slot->orig_urb_dma[i] != 0ULL)
+            if (u && slot->orig_urb_buf[i] != NULL) {
+                *(void **)((u8 *)u + g_off.urb_transfer_buffer) = slot->orig_urb_buf[i];
                 *(dma_addr_t *)((u8 *)u + g_off.urb_transfer_dma) = slot->orig_urb_dma[i];
+            }
             slot->urb_zc_bytes[i] = 0U;
             slot->urb_zc_frames[i] = 0U;
         }
@@ -832,8 +858,9 @@ static ATTR_COLD void kpm_upgrade_data_ep(struct kpm_zc_slot *slot, void *ep)
     slot->bei_deep_active = 0U;
     slot->target_ms_used = 0U;
 
-    /* Skip BEI URB resizing if active_mask != 0 or implicit feedback sink */
-    if (*(u64 *)((u8 *)ep + g_off.ep_active_mask) != 0ULL || slot->is_implicit_fb)
+    /* Gate non-power-of-two BEI URB resizing strictly on verified xHCI HCD ("xhci*"),
+     * active_mask == 0, and non-implicit feedback (DWC2 DDMA uses &(npacks-1) bitmask). */
+    if (!slot->is_xhci || *(u64 *)((u8 *)ep + g_off.ep_active_mask) != 0ULL || slot->is_implicit_fb)
         return;
 
     void *runtime = *(void **)((u8 *)slot->substream + g_off.substream_runtime);
@@ -972,8 +999,8 @@ static ATTR_COLD void kpm_upgrade_sync_ep(struct kpm_zc_slot *slot, void *ep)
     u32 ep_type = *(u32 *)((u8 *)ep + g_off.ep_type);
     u32 ep_pipe = *(u32 *)((u8 *)ep + g_off.ep_pipe);
     u32 orig_nurbs = *(u32 *)((u8 *)ep + g_off.ep_nurbs);
-    /* Coalesce inbound (USB_DIR_IN = 0x80) explicit feedback endpoints only */
-    if (ep_type != USB_ENDPOINT_TYPE_SYNC || (ep_pipe & 0x80U) == 0U ||
+    /* Coalesce inbound (USB_DIR_IN = 0x80) explicit feedback endpoints on verified xHCI only */
+    if (!slot->is_xhci || ep_type != USB_ENDPOINT_TYPE_SYNC || (ep_pipe & 0x80U) == 0U ||
         orig_nurbs < KPM_ZC_SYNC_NURBS || orig_nurbs > KPM_MAX_URBS ||
         !slot->coherent_ok || !slot->ring_vaddr)
         return;
@@ -989,13 +1016,17 @@ static ATTR_COLD void kpm_upgrade_sync_ep(struct kpm_zc_slot *slot, void *ep)
     void *urb0 = *(void **)(urbs_base + g_off.ctx_urb);
     if (slot->sync_ep == ep && slot->zc_sync_urb[0] != NULL && urb0 == slot->zc_sync_urb[0]) {
         u32 sp = slot->sync_urb_packets;
+        size_t fb_base_off = slot->ring_alloc_bytes - (2UL * KPM_ZC_SYNC_SLICE_BYTES);
         for (u32 i = 0; i < KPM_ZC_SYNC_NURBS; i++) {
             void *su = slot->zc_sync_urb[i];
             if (!su)
                 continue;
-            u8 *fb_va = *(u8 **)((u8 *)su + g_off.urb_transfer_buffer);
-            if (fb_va)
-                kpm_memzero(fb_va, KPM_ZC_SYNC_SLICE_BYTES);
+            size_t slice_off = fb_base_off + (size_t)i * KPM_ZC_SYNC_SLICE_BYTES;
+            u8 *fb_va = slot->ring_vaddr + slice_off;
+            dma_addr_t fb_dma = slot->ring_dma + slice_off;
+            kpm_memzero(fb_va, KPM_ZC_SYNC_SLICE_BYTES);
+            *(void **)((u8 *)su + g_off.urb_transfer_buffer) = fb_va;
+            *(dma_addr_t *)((u8 *)su + g_off.urb_transfer_dma) = fb_dma;
             *(u32 *)((u8 *)su + g_off.urb_transfer_buffer_length) = sp * 4U;
             *(u32 *)((u8 *)su + g_off.urb_number_of_packets) = sp;
             struct usb_iso_pkt_desc *desc =
@@ -1164,11 +1195,30 @@ static ATTR_COLD int hook_snd_usb_pcm_prepare(void *substream)
             can_zc = false;
     }
 
+    void *pre_data_ep = *(void **)((u8 *)subs + g_off.subs_data_ep);
     void *pre_sync_ep = *(void **)((u8 *)subs + g_off.subs_sync_ep);
     slot->is_implicit_fb = 0U;
-    if (pre_sync_ep != NULL &&
-        *(u32 *)((u8 *)pre_sync_ep + g_off.ep_type) == USB_ENDPOINT_TYPE_DATA) {
+    if ((pre_sync_ep != NULL &&
+         *(u32 *)((u8 *)pre_sync_ep + g_off.ep_type) == USB_ENDPOINT_TYPE_DATA) ||
+        (g_off.is_6x_usb && pre_data_ep != NULL &&
+         *(u8 *)((u8 *)pre_data_ep + g_off.ep_implicit_fb) != 0U)) {
         slot->is_implicit_fb = 1U;
+    }
+
+    u64 orig_stop = *(u64 *)((u8 *)runtime + g_off.rt_stop_threshold);
+    u64 buf_sz = *(u64 *)((u8 *)runtime + g_off.rt_buffer_size);
+    bool bumped_stop = false;
+    if (g_off.is_6x_usb && !slot->is_implicit_fb && orig_stop < buf_sz) {
+        /* Custom sub-buffer stop_threshold on 6.x: preserve 100% stock lowlatency_playback */
+        can_zc = false;
+        slot->mmap_sync_armed = 0U;
+    } else if ((can_zc || slot->mmap_sync_armed) && g_off.is_6x_usb &&
+               !slot->is_implicit_fb && orig_stop == buf_sz) {
+        /* Temporarily bump stop_threshold by +1 across 6.x snd_usb_pcm_prepare so
+         * in_free_wheeling_mode(runtime) disables lowlatency_playback & starts endpoints
+         * autonomously (eliminating any need for .ack SYNC_PTR calls under mmap_sync). */
+        *(u64 *)((u8 *)runtime + g_off.rt_stop_threshold) = buf_sz + 1ULL;
+        bumped_stop = true;
     }
 
     slot->zc_active = can_zc ? 1U : 0U;
@@ -1178,20 +1228,6 @@ static ATTR_COLD int hook_snd_usb_pcm_prepare(void *substream)
     for (u32 i = 0; i < KPM_MAX_URBS; i++) {
         slot->urb_zc_bytes[i] = 0U;
         slot->urb_zc_frames[i] = 0U;
-    }
-
-    /* Temporarily bump stop_threshold by +1 across 6.x snd_usb_pcm_prepare so
-     * in_free_wheeling_mode(runtime) disables lowlatency_playback & starts endpoints
-     * autonomously (eliminating any need for .ack SYNC_PTR calls under mmap_sync). */
-    u64 orig_stop = *(u64 *)((u8 *)runtime + g_off.rt_stop_threshold);
-    u64 buf_sz = *(u64 *)((u8 *)runtime + g_off.rt_buffer_size);
-    bool bumped_stop = false;
-    if ((can_zc || slot->mmap_sync_armed) && g_off.is_6x_usb &&
-        !slot->is_implicit_fb && orig_stop == buf_sz) {
-        *(u64 *)((u8 *)runtime + g_off.rt_stop_threshold) = buf_sz + 1ULL;
-        bumped_stop = true;
-    } else if (g_off.is_6x_usb && !slot->is_implicit_fb && orig_stop < buf_sz) {
-        slot->mmap_sync_armed = 0U;
     }
 
     slot->preparing = 1U;
@@ -1215,6 +1251,14 @@ static ATTR_COLD int hook_snd_usb_pcm_prepare(void *substream)
     }
     if (g_off.is_6x_usb && (*(u8 *)((u8 *)ep + g_off.ep_implicit_fb) != 0U))
         slot->is_implicit_fb = 1U;
+
+    /* Fail-closed if vendor DSP offload (e.g. Exynos ABOX snd_vendor_set_rate) bypassed
+     * start_endpoints(), leaving active_mask == 0 or stock URB pointers unrecorded. */
+    if (slot->zc_data_urb[0] == NULL || slot->orig_urb_buf[0] == NULL ||
+        (!slot->is_implicit_fb && *(u64 *)((u8 *)ep + g_off.ep_active_mask) == 0ULL)) {
+        slot->zc_active = 0U;
+        return rc;
+    }
 
     u32 frame_bits = *(u32 *)((u8 *)runtime + g_off.rt_frame_bits);
     u32 stride = *(u32 *)((u8 *)ep + g_off.ep_stride);
@@ -1274,6 +1318,8 @@ static ATTR_COLD int hook_snd_usb_pcm_prepare(void *substream)
     return rc;
 }
 
+static ATTR_COLD void kpm_restore_ep_urbs(struct kpm_zc_slot *slot);
+
 /*
  * Hook 7: snd_pcm_lib_malloc_pages — Allocates one contiguous DMA-coherent ring
  * plus 1 extra coherent tail page via SNDRV_DMA_TYPE_DEV on the USB controller's
@@ -1288,6 +1334,10 @@ static ATTR_COLD int hook_snd_pcm_lib_malloc_pages(void *substream, size_t size)
     void *runtime = *(void **)((u8 *)substream + g_off.substream_runtime);
     if (!runtime)
         return orig_snd_pcm_lib_malloc_pages(substream, size);
+
+    /* Detach any cached SYNC/DATA URB pointers before orig_malloc frees a prior ring */
+    if (slot->ring_vaddr != NULL)
+        kpm_restore_ep_urbs(slot);
 
     s32 orig_type = *(s32 *)((u8 *)substream + g_off.substream_dmab_type);
     void *orig_dev = *(void **)((u8 *)substream + g_off.substream_dmab_dev);
@@ -1556,6 +1606,16 @@ static ATTR_COLD long kpm_handle_zc_ioctl(void *substream, unsigned long arg)
         if (!sdev)
             return -ENODEV;
 
+        /* Verify whether host controller is xHCI ("xhci*"); non-xHCI HCDs (dwc2, musb, ehci)
+         * still receive Zero-Copy + MMAP_SYNC while keeping stock power-of-two URB packet counts */
+        u8 is_xhci = 0U;
+        if (g_off.hcd_driver != KPM_OFF_INVALID) {
+            const void *drv = *(const void *const *)((const u8 *)bus + g_off.hcd_driver);
+            const char *desc = drv ? *(const char *const *)drv : NULL;
+            if (desc && desc[0] == 'x' && desc[1] == 'h' && desc[2] == 'c' && desc[3] == 'i')
+                is_xhci = 1U;
+        }
+
         unsigned long daif = kpm_slot_lock_irqsave();
         struct kpm_zc_slot *slot = NULL;
         for (u32 i = 0; i < KPM_MAX_SLOTS; i++) {
@@ -1592,6 +1652,7 @@ static ATTR_COLD long kpm_handle_zc_ioctl(void *substream, unsigned long arg)
 
                     slot->subs = subs;
                     slot->sysdev = sdev;
+                    slot->is_xhci = is_xhci;
                     slot->mmap_sync_armed = 1U;
                     WRITE_ONCE(slot->substream, substream);
                     __atomic_add_fetch(&g_active_slots, 1U, __ATOMIC_RELEASE);
@@ -1792,6 +1853,7 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
         .snd_pcm_sync_ptr           = (const u32 *)kpm_lookup_sym("snd_pcm_sync_ptr"),
         .snd_pcm_common_ioctl       = (const u32 *)target_snd_pcm_common_ioctl,
         .usb_free_coherent          = (const u32 *)target_usb_free_coherent,
+        .usb_hcd_get_frame_number   = (const u32 *)kpm_lookup_sym("usb_hcd_get_frame_number"),
         .usb_alloc_urb              = (const u32 *)fn_usb_alloc_urb,
         .snd_usb_preallocate_buffer = (const u32 *)kpm_lookup_sym("snd_usb_preallocate_buffer"),
         .snd_usb_pcm_pointer        = (const u32 *)kpm_lookup_sym("snd_usb_pcm_pointer"),
@@ -1883,7 +1945,7 @@ static ATTR_COLD long usb_audio_zc_ctl0(const char *ctl_args, char *out_msg, int
     char msg[384];
     struct kpm_sbuf sb = { .buf = msg, .cap = sizeof(msg), .len = 0 };
 
-    sbuf_puts(&sb, "usb_audio_zc v1.2.1: ready=");
+    sbuf_puts(&sb, "usb_audio_zc v1.2.2: ready=");
     sbuf_putu(&sb, READ_ONCE(g_ready));
     sbuf_puts(&sb, " active=");
     sbuf_putu(&sb, READ_ONCE(g_active_slots));

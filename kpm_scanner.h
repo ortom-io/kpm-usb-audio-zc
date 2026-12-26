@@ -66,9 +66,10 @@ struct kpm_offsets {
     u32 rt_dma_bytes;
     u32 rt_dma_buffer_p;
 
-    /* struct usb_device & struct usb_bus */
+    /* struct usb_device, struct usb_bus & struct usb_hcd */
     u32 udev_bus;
     u32 ubus_sysdev;
+    u32 hcd_driver;
 
     /* struct snd_usb_substream & struct audioformat */
     u32 subs_dev;
@@ -112,12 +113,14 @@ struct kpm_offsets {
     u32 ep_phase;
     u32 ep_maxpacksize;
     u32 ep_maxframesize;
+    u32 ep_max_urb_packs;
     u32 ep_max_urb_frames;
     u32 ep_syncmaxsize;
     u32 ep_fill_max_byte;
     u32 ep_datainterval;
     u32 ep_syncinterval;
     u32 ep_stride;
+    u32 ep_skip_packets;
     u32 ep_implicit_fb;
 
     /* struct snd_urb_ctx & struct urb */
@@ -150,6 +153,7 @@ struct kpm_scan_inputs {
     const u32 *snd_pcm_sync_ptr;
     const u32 *snd_pcm_common_ioctl;
     const u32 *usb_free_coherent;
+    const u32 *usb_hcd_get_frame_number; /* Optional: decodes usb_hcd->driver for xHCI check */
     const u32 *usb_alloc_urb;
     const u32 *snd_usb_preallocate_buffer;
     const u32 *snd_usb_pcm_pointer;
@@ -715,6 +719,43 @@ static bool kpm_scan_usb_audio(const struct kpm_scan_inputs *in, struct kpm_offs
     }
     o->urb_iso_frame_desc = urb_hdr_sz;
 
+    /* 2a-bis. usb_hcd_get_frame_number(x0=udev): decode struct usb_hcd -> driver offset */
+    if (in->usb_hcd_get_frame_number) {
+        u32 hcd_mask = 0U;
+        for (int i = 0; i < 24; i++) {
+            u32 insn = in->usb_hcd_get_frame_number[i];
+            if (a64_is_mov_reg(insn, &rd, &rm) && (hcd_mask & (1U << rm))) {
+                hcd_mask |= (1U << rd);
+                continue;
+            }
+            if (a64_is_ldr64_uimm(insn, &rt, &rn, &off)) {
+                if (rn == 0U && off == o->udev_bus) {
+                    hcd_mask |= (1U << rt);
+                    continue;
+                }
+                if ((hcd_mask & (1U << rn)) && off >= 0x100U && off <= 0x400U) {
+                    for (int k = i + 1; k <= i + 6 && k < 28; k++) {
+                        u32 frt, frn, foff;
+                        if (a64_is_ldr64_uimm(in->usb_hcd_get_frame_number[k], &frt, &frn, &foff) &&
+                            frn == rt && foff >= 0x40U && foff <= 0x90U) {
+                            o->hcd_driver = off;
+                            break;
+                        }
+                    }
+                    if (o->hcd_driver != KPM_OFF_INVALID)
+                        break;
+                }
+                hcd_mask &= ~(1U << rt);
+            }
+            if (a64_is_ret(insn) && o->hcd_driver != KPM_OFF_INVALID)
+                break;
+        }
+        if (o->hcd_driver == KPM_OFF_INVALID) {
+            *err_step = 201;
+            return false;
+        }
+    }
+
     /* Cross-check struct urb post-sg shift (0 on 5.10..6.12, +8 on 6.13+ with sgt) */
     u32 urb_ctx_seen = KPM_OFF_INVALID;
     for (int i = 0; i < 20; i++) {
@@ -1012,7 +1053,9 @@ static bool kpm_scan_usb_audio(const struct kpm_scan_inputs *in, struct kpm_offs
     }
 
     /* 2h. snd_complete_urb(x0=urb) & snd_usb_endpoint_set_params:
-     *     decode ctx_ep, ctx_index, ep_pipe, ep_nurbs, ep_active_mask */
+     *     decode ctx_ep, ctx_index, ep_pipe, ep_nurbs, ep_active_mask.
+     *     Supports both 5.10..6.12 (ep_stride - ep_pipe == 0x54) and 6.14+ / LTS backports
+     *     with ep->max_urb_packs inserted before max_urb_frames (ep_stride - ep_pipe == 0x58). */
     for (int i = 0; i < 420; i++) {
         u32 insn = in->snd_complete_urb[i];
         u64 mval;
@@ -1022,7 +1065,8 @@ static bool kpm_scan_usb_audio(const struct kpm_scan_inputs *in, struct kpm_offs
         if (a64_is_ldr32_uimm(insn, &rt, &rn, &off) && off == 0x20U &&
             o->ctx_index == KPM_OFF_INVALID)
             o->ctx_index = 0x20U;
-        if (a64_is_movz(insn, &rd, &mval) && mval == (u64)(o->ep_stride - 0x54U))
+        if (a64_is_movz(insn, &rd, &mval) &&
+            (mval == (u64)(o->ep_stride - 0x54U) || mval == (u64)(o->ep_stride - 0x58U)))
             o->ep_pipe = (u32)mval;
         if (a64_is_ret(insn) && o->ctx_ep != KPM_OFF_INVALID &&
             o->ctx_index != KPM_OFF_INVALID && o->ep_pipe != KPM_OFF_INVALID)
@@ -1032,7 +1076,7 @@ static bool kpm_scan_usb_audio(const struct kpm_scan_inputs *in, struct kpm_offs
         for (int i = 0; i < 320; i++) {
             u64 mval;
             if (a64_is_movz(in->snd_usb_endpoint_set_params[i], &rd, &mval) &&
-                mval == (u64)(o->ep_stride - 0x54U)) {
+                (mval == (u64)(o->ep_stride - 0x54U) || mval == (u64)(o->ep_stride - 0x58U))) {
                 o->ep_pipe = (u32)mval;
                 break;
             }
@@ -1054,16 +1098,20 @@ static bool kpm_scan_usb_audio(const struct kpm_scan_inputs *in, struct kpm_offs
                 break;
         }
     }
+    u32 pipe_to_stride = (o->ep_pipe != KPM_OFF_INVALID && o->ep_stride > o->ep_pipe)
+        ? (o->ep_stride - o->ep_pipe)
+        : 0U;
     if (o->ctx_ep != 0x18U || o->ctx_index != 0x20U ||
         o->ep_active_mask == KPM_OFF_INVALID ||
         o->ep_pipe == KPM_OFF_INVALID ||
-        o->ep_pipe + 0x54U != o->ep_stride) {
+        (pipe_to_stride != 0x54U && pipe_to_stride != 0x58U)) {
         *err_step = 207;
         return false;
     }
 
-    /* Populate & lock-in the verified invariant block [ep_pipe .. ep_stride] */
+    /* Populate & lock-in the dual-anchored invariant block [ep_pipe .. ep_implicit_fb] */
     u32 P = o->ep_pipe;
+    u32 S = o->ep_stride;
     o->ep_packsize0     = P + 0x04U;
     o->ep_packsize1     = P + 0x08U;
     o->ep_sample_rem    = P + 0x0cU;
@@ -1075,13 +1123,14 @@ static bool kpm_scan_usb_audio(const struct kpm_scan_inputs *in, struct kpm_offs
     o->ep_phase         = P + 0x28U;
     o->ep_maxpacksize   = P + 0x2cU;
     o->ep_maxframesize  = P + 0x30U;
-    /* ep_max_urb_frames == P + 0x34 already cross-checked! */
-    o->ep_syncmaxsize   = P + 0x40U;
-    o->ep_fill_max_byte = P + 0x44U;
-    o->ep_datainterval  = P + 0x48U;
-    o->ep_syncinterval  = P + 0x4cU;
-    /* ep_stride == P + 0x54 already cross-checked! */
-    o->ep_implicit_fb   = o->is_6x_usb ? (P + 0x5cU) : (P + 0x64U);
+    o->ep_max_urb_packs = (pipe_to_stride == 0x58U) ? (P + 0x34U) : KPM_OFF_INVALID;
+    /* ep_max_urb_frames == S - 0x20 already cross-checked! */
+    o->ep_syncmaxsize   = S - 0x14U;
+    o->ep_fill_max_byte = S - 0x10U;
+    o->ep_datainterval  = S - 0x0cU;
+    o->ep_syncinterval  = S - 0x08U;
+    o->ep_skip_packets  = o->is_6x_usb ? (S + 0x04U) : (S + 0x0cU);
+    o->ep_implicit_fb   = o->is_6x_usb ? (S + 0x08U) : (S + 0x10U);
     o->ctx_packet_size  = o->is_6x_usb ? 0x2cU : 0x28U;
 
     /* 2i. snd_usb_endpoint_set_params: decode ep_type, ep_sync_ptr, ep_nurbs, ep_urbs, urb_ctx_size */

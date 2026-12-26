@@ -39,8 +39,8 @@ Stock Linux `snd-usb-audio` + `xhci-hcd` on Android GKI introduces three kernel 
 | :--- | :--- |
 | **Root / KPM Loaders** | **KPatch-Next** (standalone or with KernelSU-Next), **APatch**, **KernelPatch `0.11`–`0.14+`**, **SukiSU-Ultra**, **ReSukiSU** |
 | **Architecture & Security** | `arm64-v8a` (`EM_AARCH64` `ET_REL`), Clang **KCFI / CFI jump-tables** (`.cfi_jt`), **ARMv8.5 BTI**, **Shadow Call Stack** (`-ffixed-x18`), `-mgeneral-regs-only` |
-| **Kernel Versions** | Android GKI & custom OSS ARM64 kernels **`5.10`**, **`5.15`**, **`6.1`**, **`6.6`**, **`6.12+`** (`4 KB` and `16 KB` `PAGE_SIZE`, including `6.10+` `*_noprof` allocators) |
-| **USB Audio Devices** | UAC1 / UAC2 Asynchronous (explicit `16.16` / `10.14` feedback), Adaptive, and Synchronous DACs; Zero-Copy + Mmap Sync also active on Implicit Feedback interfaces (with stock URB sizing preserved) |
+| **Kernel Versions** | Android GKI & custom OSS ARM64 kernels **`5.10`**, **`5.15`**, **`6.1`**, **`6.6`**, **`6.12`**, **`6.14–6.18+`** (`4 KB` and `16 KB` `PAGE_SIZE`, including `6.10+` `*_noprof` allocators and `6.14+` `ep->max_urb_packs`) |
+| **USB Controllers & DACs** | Auto-verifies `xhci-hcd` for hardware `TRB_BEI` (gracefully preserving stock packet counts on legacy `dwc2`/`musb`/`ehci` while keeping Zero-Copy + Mmap Sync); supports UAC1 / UAC2 Asynchronous (`16.16` / `10.14`), Adaptive, Synchronous, Implicit Feedback, `skip_packets` / Tenor quirks, and `usbmon` waveform capture |
 
 Instead of brittle hardcoded `struct` definitions or `ANDROID_VENDOR_DATA` guesses, [`kpm_scanner.h`](kpm_scanner.h) disassembles the running kernel's own machine instructions (`snd_pcm_mmap`, `copy_to_urb`, `prepare_playback_urb`, `retire_playback_urb`, `snd_usb_endpoint_set_params`, etc.) at module init and cross-checks `PAGE_SHIFT` against hardware `TCR_EL1.TG1`. If any offset cannot be proven 100%, initialization aborts cleanly (`fail-closed`).
 
