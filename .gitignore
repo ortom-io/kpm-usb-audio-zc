@@ -1,0 +1,3 @@
+*.o
+*.kpm
+test_kpm_scanner
