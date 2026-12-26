@@ -103,25 +103,21 @@ typedef enum {
     HOOK_CHAIN_FULL = 4090,
 } hook_err_t;
 
-extern u32 kver;
-extern u32 kpver;
 extern hook_err_t hook(void *func, void *replace, void **backup);
 extern void unhook(void *func);
 extern int compat_copy_to_user(void *to, const void *from, int len);
 
 /*
- * Dual-mode symbol resolver for kallsyms_lookup_name & printk:
- * - Standard kpimg & kpm-lkm export these as writable function-pointer variables
+ * Dual-mode symbol resolver for kallsyms_lookup_name:
+ * - Standard kpimg & kpm-lkm export it as a writable function-pointer variable
  *   whose 64-bit content is a canonical EL1 address (0xffff............).
  * - Legacy direct-symbol bridges may bind the symbol directly to the function's
  *   code entry, where two AArch64 prologue instructions never have bits[63:48]==0xffff
  *   (0xffffXXXX is permanently unallocated/UDF in AArch64).
  */
 extern const u64 kallsyms_lookup_name;
-extern const u64 printk;
 
 typedef unsigned long (*kp_kallsyms_lookup_fn_t)(const char *name);
-typedef int (*kp_printk_fn_t)(const char *fmt, ...);
 
 static ATTR_INLINE uintptr_t kp_resolve_dual_sym(const volatile u64 *sym_slot)
 {

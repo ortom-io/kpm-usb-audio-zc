@@ -33,7 +33,7 @@
 #include "kpm_usb_audio_uapi.h"
 
 KPM_NAME("usb_audio_zc");
-KPM_VERSION("1.0.3");
+KPM_VERSION("1.1.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("NLPlayer");
 KPM_DESCRIPTION("Hardware Zero-Copy USB Audio, Lock-Free Mmap Sync & Sub-Audible xHCI BEI");
@@ -248,12 +248,6 @@ struct ATTR_ALIGNED(64) kpm_zc_slot {
     void *orig_sync_buf[KPM_ZC_SYNC_NURBS];
     dma_addr_t orig_sync_dma[KPM_ZC_SYNC_NURBS];
     u32 orig_sync_len[KPM_ZC_SYNC_NURBS];
-
-    u64 stat_zc_urbs;
-    u64 stat_zc_bytes;
-    u64 stat_wrap_splices;
-    u64 stat_periods;
-    u64 stat_sync_urbs;
 };
 
 _Static_assert(__builtin_offsetof(struct kpm_zc_slot, phase) == 64UL,
@@ -271,7 +265,6 @@ struct kpm_xhci_host_entry {
 
 /* Global runtime state */
 static kp_kallsyms_lookup_fn_t g_kallsyms_lookup;
-static kp_printk_fn_t g_printk;
 static struct kpm_offsets g_off;
 static struct kpm_zc_slot g_slots[KPM_MAX_SLOTS];
 static struct kpm_xhci_host_entry g_xhci_hosts[KPM_MAX_XHCI_HOSTS];
@@ -283,15 +276,6 @@ static volatile u32 g_active_slots;
 static volatile u32 g_ready;
 static void *g_shared_pages_base;
 static size_t g_shared_pages_bytes;
-
-/* Cumulative lifetime telemetry for KPM_CTL0 */
-static volatile u64 g_total_opens;
-static volatile u64 g_total_zc_urbs;
-static volatile u64 g_total_zc_bytes;
-static volatile u64 g_total_splices;
-static volatile u64 g_total_sync_urbs;
-static volatile u64 g_total_rejects;
-static volatile u32 g_last_reject_step;
 
 /* Resolved kernel helper functions */
 typedef void *(*fn_alloc_pages_exact_t)(size_t size, gfp_t gfp_mask);
@@ -645,8 +629,7 @@ static ATTR_COLD void *hook_xhci_alloc_interrupter(void *xhci, int segs, gfp_t f
 static ATTR_COLD ATTR_NOINLINE u32
 kpm_splice_wrap_tail(u8 *__restrict__ ring_vaddr, u32 buffer_bytes,
                      u32 sub_off, u32 pkt_bytes,
-                     struct usb_iso_pkt_desc *__restrict__ desc,
-                     struct kpm_zc_slot *__restrict__ slot)
+                     struct usb_iso_pkt_desc *__restrict__ desc)
 {
     u32 first = buffer_bytes - sub_off;
     u32 second = pkt_bytes - first;
@@ -656,7 +639,6 @@ kpm_splice_wrap_tail(u8 *__restrict__ ring_vaddr, u32 buffer_bytes,
         kpm_memcpy(tail + first, ring_vaddr, second);
     desc->offset = buffer_bytes;
     desc->length = pkt_bytes;
-    slot->stat_wrap_splices++;
     return second;
 }
 
@@ -739,7 +721,7 @@ static ATTR_HOT int hook_prepare_playback_urb(void *subs, void *urb, unsigned lo
         u32 next_off = sub_off + pkt_bytes;
         if (unlikely(next_off > buffer_bytes)) {
             sub_off = kpm_splice_wrap_tail(ring_va, buffer_bytes, sub_off,
-                                           pkt_bytes, &desc[i], slot);
+                                           pkt_bytes, &desc[i]);
             did_splice = true;
         } else {
             desc[i].offset = sub_off;
@@ -828,15 +810,11 @@ static ATTR_HOT void hook_retire_playback_urb(void *subs, void *urb)
         *(u32 *)((u8 *)subs + g_off.subs_period_elapsed_pending) = 0U;
 
     bool running = ((*(u8 *)((u8 *)subs + g_off.subs_running_byte)) & 1U) != 0U;
-    slot->stat_zc_urbs++;
-    slot->stat_zc_bytes += bytes;
 
     fn_raw_spin_unlock_irqrestore(lock_ptr, irq_flags);
 
-    if (unlikely(elapsed && running)) {
-        slot->stat_periods++;
+    if (unlikely(elapsed && running))
         fn_snd_pcm_period_elapsed(slot->substream);
-    }
 }
 
 /*
@@ -855,53 +833,54 @@ static ATTR_HOT void hook_snd_complete_urb(void *urb)
             void *ep = *(void **)((u8 *)ctx + g_off.ctx_ep);
             u32 idx = *(u32 *)((u8 *)ctx + g_off.ctx_index);
 
-            for (u32 s = 0; s < KPM_MAX_SLOTS; s++) {
-                struct kpm_zc_slot *slot = &g_slots[s];
-                if (!READ_ONCE(slot->substream))
-                    continue;
+            if (likely(idx < KPM_MAX_URBS)) {
+                for (u32 s = 0; s < KPM_MAX_SLOTS; s++) {
+                    struct kpm_zc_slot *slot = &g_slots[s];
+                    if (!READ_ONCE(slot->substream))
+                        continue;
 
-                if (ep == slot->data_ep && idx < KPM_MAX_URBS) {
-                    if (slot->orig_urb_dma[idx] != 0ULL)
-                        *(dma_addr_t *)((u8 *)urb + g_off.urb_transfer_dma) = slot->orig_urb_dma[idx];
-                    s32 st = *(s32 *)((u8 *)urb + g_off.urb_status);
-                    if (unlikely(st == -ENOENT || st == -ECONNRESET ||
-                                 st == -ESHUTDOWN || st == -ENODEV)) {
-                        slot->urb_zc_bytes[idx] = 0U;
-                        slot->urb_zc_frames[idx] = 0U;
+                    if (ep == slot->data_ep) {
+                        if (slot->orig_urb_dma[idx] != 0ULL)
+                            *(dma_addr_t *)((u8 *)urb + g_off.urb_transfer_dma) = slot->orig_urb_dma[idx];
+                        s32 st = *(s32 *)((u8 *)urb + g_off.urb_status);
+                        if (unlikely(st == -ENOENT || st == -ECONNRESET ||
+                                     st == -ESHUTDOWN || st == -ENODEV)) {
+                            slot->urb_zc_bytes[idx] = 0U;
+                            slot->urb_zc_frames[idx] = 0U;
+                        }
+                        break;
                     }
-                    break;
-                }
 
-                if (ep == slot->sync_ep && slot->sync_deep_active && idx < KPM_ZC_SYNC_NURBS) {
-                    u32 npacks = slot->sync_urb_packets;
-                    if (likely(npacks > 1U)) {
-                        *(u32 *)((u8 *)urb + g_off.urb_number_of_packets) = npacks;
-                        *(u32 *)((u8 *)urb + g_off.urb_transfer_buffer_length) = npacks * 4U;
-                    }
-                    s32 st = *(s32 *)((u8 *)urb + g_off.urb_status);
-                    if (likely(st == 0)) {
-                        u32 urb_npacks = *(u32 *)((u8 *)urb + g_off.urb_number_of_packets);
-                        struct usb_iso_pkt_desc *desc =
-                            (struct usb_iso_pkt_desc *)((u8 *)urb + g_off.urb_iso_frame_desc);
-                        u8 *tbuf = *(u8 **)((u8 *)urb + g_off.urb_transfer_buffer);
-                        s32 fresh = -1;
-                        for (s32 k = (s32)urb_npacks - 1; k >= 0; k--) {
-                            if (desc[k].status == 0 && desc[k].actual_length >= 3U) {
-                                fresh = k;
-                                break;
+                    if (ep == slot->sync_ep && slot->sync_deep_active && idx < KPM_ZC_SYNC_NURBS) {
+                        u32 npacks = slot->sync_urb_packets;
+                        if (likely(npacks > 1U)) {
+                            *(u32 *)((u8 *)urb + g_off.urb_number_of_packets) = npacks;
+                            *(u32 *)((u8 *)urb + g_off.urb_transfer_buffer_length) = npacks * 4U;
+                        }
+                        s32 st = *(s32 *)((u8 *)urb + g_off.urb_status);
+                        if (likely(st == 0)) {
+                            u32 urb_npacks = *(u32 *)((u8 *)urb + g_off.urb_number_of_packets);
+                            struct usb_iso_pkt_desc *desc =
+                                (struct usb_iso_pkt_desc *)((u8 *)urb + g_off.urb_iso_frame_desc);
+                            u8 *tbuf = *(u8 **)((u8 *)urb + g_off.urb_transfer_buffer);
+                            s32 fresh = -1;
+                            for (s32 k = (s32)urb_npacks - 1; k >= 0; k--) {
+                                if (desc[k].status == 0 && desc[k].actual_length >= 3U) {
+                                    fresh = k;
+                                    break;
+                                }
+                            }
+                            if (likely(fresh > 0)) {
+                                *(u32 *)tbuf = *(const u32 *)(tbuf + ((u32)fresh * 4U));
+                                desc[0].actual_length = desc[fresh].actual_length;
+                                desc[0].status = 0;
+                            } else if (unlikely(fresh < 0)) {
+                                desc[0].actual_length = 0U;
+                                desc[0].status = -EPROTO;
                             }
                         }
-                        if (likely(fresh > 0)) {
-                            *(u32 *)tbuf = *(const u32 *)(tbuf + ((u32)fresh * 4U));
-                            desc[0].actual_length = desc[fresh].actual_length;
-                            desc[0].status = 0;
-                        } else if (unlikely(fresh < 0)) {
-                            desc[0].actual_length = 0U;
-                            desc[0].status = -EPROTO;
-                        }
-                        slot->stat_sync_urbs++;
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -1290,7 +1269,7 @@ static ATTR_COLD void kpm_upgrade_sync_ep(struct kpm_zc_slot *slot, void *ep)
         }
     }
 
-    /* Carve 2 x 256B coherent feedback buffers from the top 512B of our kernel-only tail page */
+    /* Carve 2 x 640B coherent feedback buffers from the top 1280B of our kernel-only tail page */
     size_t fb_base_off = slot->ring_alloc_bytes - (2UL * KPM_ZC_SYNC_SLICE_BYTES);
     for (u32 i = 0; i < KPM_ZC_SYNC_NURBS; i++) {
         u8 *ctx = urbs_base + (size_t)i * g_off.urb_ctx_size;
@@ -1681,7 +1660,7 @@ static ATTR_COLD void kpm_restore_ep_urbs(struct kpm_zc_slot *slot)
 /*
  * Hook 9: snd_usb_pcm_close — Restores stock runtime->status & runtime->control
  * right before snd_pcm_release_substream invokes snd_pcm_detach_substream(),
- * restores cached endpoint URBs, folds slot stats into global telemetry, and releases the slot.
+ * restores cached endpoint URBs, and releases the slot.
  */
 static ATTR_COLD int hook_snd_usb_pcm_close(void *substream)
 {
@@ -1700,11 +1679,6 @@ static ATTR_COLD int hook_snd_usb_pcm_close(void *substream)
         }
 
         unsigned long daif = kpm_slot_lock_irqsave();
-        __atomic_fetch_add(&g_total_zc_urbs, slot->stat_zc_urbs, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_total_zc_bytes, slot->stat_zc_bytes, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_total_splices, slot->stat_wrap_splices, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_total_sync_urbs, slot->stat_sync_urbs, __ATOMIC_RELAXED);
-
         void *keep_st = slot->kpm_status;
         void *keep_ct = slot->kpm_control;
         u64 keep_st_pfn = slot->status_pfn;
@@ -1747,13 +1721,6 @@ static ATTR_COLD bool kpm_match_usb_playback_ops(const void *ops)
     return ok_close && ok_prep;
 }
 
-static ATTR_COLD long kpm_reject_zc_ioctl(u32 step, long err)
-{
-    __atomic_fetch_add(&g_total_rejects, 1ULL, __ATOMIC_RELAXED);
-    WRITE_ONCE(g_last_reject_step, step);
-    return err;
-}
-
 static ATTR_COLD long kpm_handle_zc_ioctl(void *substream, unsigned long arg)
 {
     if (!substream || !arg || !READ_ONCE(g_ready))
@@ -1768,20 +1735,20 @@ static ATTR_COLD long kpm_handle_zc_ioctl(void *substream, unsigned long arg)
     fn_kfree(ubuf);
 
     if (req.magic != KPM_ZC_MAGIC || req.abi_version != KPM_ZC_ABI_VERSION)
-        return kpm_reject_zc_ioctl(1U, -EINVAL);
+        return -EINVAL;
 
     u32 stream_dir = *(u32 *)((u8 *)substream + g_off.substream_stream);
     if (stream_dir != 0U)
-        return kpm_reject_zc_ioctl(2U, -ENOTTY); /* Playback only */
+        return -ENOTTY; /* Playback only */
 
     void *runtime = *(void **)((u8 *)substream + g_off.substream_runtime);
     void *ops = *(void **)((u8 *)substream + (g_off.substream_runtime - 8U));
     if (!runtime || !ops)
-        return kpm_reject_zc_ioctl(3U, -ENXIO);
+        return -ENXIO;
 
     /* Prove mathematically that substream->ops is snd_usb_playback_ops (rejects I2S/ADSP cards) */
     if (!kpm_match_usb_playback_ops(ops))
-        return kpm_reject_zc_ioctl(4U, -ENOTTY);
+        return -ENOTTY;
 
     struct snd_kpm_zc_info resp;
     kpm_memzero(&resp, sizeof(resp));
@@ -1794,13 +1761,13 @@ static ATTR_COLD long kpm_handle_zc_ioctl(void *substream, unsigned long arg)
         void *subs = *(void **)((u8 *)runtime + g_off.rt_private_data);
         if (!subs || *(void **)((u8 *)subs + g_off.subs_pcm_substream) != substream ||
             *(u32 *)((u8 *)subs + g_off.subs_direction) != 0U)
-            return kpm_reject_zc_ioctl(5U, -ENXIO);
+            return -ENXIO;
 
         void *udev = *(void **)((u8 *)subs + g_off.subs_dev);
         void *bus  = udev ? *(void **)((u8 *)udev + g_off.udev_bus) : NULL;
         void *sdev = bus  ? *(void **)((u8 *)bus + g_off.ubus_sysdev) : NULL;
         if (!sdev)
-            return kpm_reject_zc_ioctl(6U, -ENODEV);
+            return -ENODEV;
 
         unsigned long daif = kpm_slot_lock_irqsave();
         struct kpm_zc_slot *slot = NULL;
@@ -1841,7 +1808,6 @@ static ATTR_COLD long kpm_handle_zc_ioctl(void *substream, unsigned long arg)
                     slot->mmap_sync_armed = 1U;
                     WRITE_ONCE(slot->substream, substream);
                     __atomic_add_fetch(&g_active_slots, 1U, __ATOMIC_RELEASE);
-                    __atomic_fetch_add(&g_total_opens, 1ULL, __ATOMIC_RELAXED);
                     break;
                 }
             }
@@ -1999,7 +1965,6 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
     (void)reserved;
 
     g_kallsyms_lookup = (kp_kallsyms_lookup_fn_t)kp_resolve_dual_sym(&kallsyms_lookup_name);
-    g_printk = (kp_printk_fn_t)kp_resolve_dual_sym(&printk);
     if (!g_kallsyms_lookup)
         return -ENOENT;
 
@@ -2023,11 +1988,8 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
 
     if (!fn_alloc_pages_exact || !fn_free_pages_exact || !fn_remap_pfn_range ||
         !fn_memdup_user || !fn_kfree || !fn_usb_alloc_urb || !target_usb_free_urb ||
-        !fn_snd_pcm_period_elapsed || !fn_raw_spin_lock_irqsave || !fn_raw_spin_unlock_irqrestore) {
-        if (g_printk)
-            g_printk("usb_audio_zc: missing core kernel helper symbol\n");
+        !fn_snd_pcm_period_elapsed || !fn_raw_spin_lock_irqsave || !fn_raw_spin_unlock_irqrestore)
         return -ENOENT;
-    }
 
     /* 2. Resolve hooked targets & scanner inspection targets */
     target_snd_pcm_common_ioctl     = kpm_lookup_sym("snd_pcm_common_ioctl");
@@ -2074,30 +2036,20 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
         .xhci_alloc_interrupter     = (const u32 *)target_xhci_alloc_interrupter,
     };
 
-    if (!target_snd_usb_pcm_close || !target_snd_usb_endpoint_start) {
-        if (g_printk)
-            g_printk("usb_audio_zc: missing snd-usb-audio target symbol\n");
+    if (!target_snd_usb_pcm_close || !target_snd_usb_endpoint_start)
         return -ENOENT;
-    }
 
     int err_step = 0;
-    if (!kpm_scan_all_offsets(&scan_in, &g_off, &err_step)) {
-        if (g_printk)
-            g_printk("usb_audio_zc: offset scanner failed closed at step %d\n", err_step);
+    if (!kpm_scan_all_offsets(&scan_in, &g_off, &err_step))
         return -EINVAL;
-    }
 
     /* Cross-check decoded PAGE_SHIFT against hardware TCR_EL1.TG1 */
     u64 tcr_el1;
     asm volatile("mrs %0, tcr_el1" : "=r"(tcr_el1));
     u32 tg1 = (u32)((tcr_el1 >> 30) & 3U);
     u32 hw_shift = (tg1 == 2U) ? 12U : ((tg1 == 1U) ? 14U : ((tg1 == 3U) ? 16U : 0U));
-    if (hw_shift != g_off.page_shift) {
-        if (g_printk)
-            g_printk("usb_audio_zc: PAGE_SHIFT mismatch (insn=%u vs TCR_EL1=%u)\n",
-                     g_off.page_shift, hw_shift);
+    if (hw_shift != g_off.page_shift)
         return -EINVAL;
-    }
 
     body_snd_usb_pcm_prepare = kpm_unwrap_cfi_branch((uintptr_t)target_snd_usb_pcm_prepare);
     body_snd_usb_pcm_close   = kpm_unwrap_cfi_branch((uintptr_t)target_snd_usb_pcm_close);
@@ -2158,8 +2110,6 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
                 g_off.xhci_erst_mode = 0U;
                 break;
             }
-            if (g_printk)
-                g_printk("usb_audio_zc: hook %zu failed (err=%d)\n", i, (int)herr);
             kpm_uninstall_all_hooks();
             fn_free_pages_exact(g_shared_pages_base, g_shared_pages_bytes);
             g_shared_pages_base = NULL;
@@ -2169,11 +2119,6 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
     }
 
     WRITE_ONCE(g_ready, 1U);
-    if (g_printk) {
-        g_printk("usb_audio_zc: ready (6x=%u page=%u erst_mode=%u rt_dma=%x ep_pipe=%x)\n",
-                 g_off.is_6x_usb, g_off.page_size, g_off.xhci_erst_mode,
-                 g_off.rt_dma_area, g_off.ep_pipe);
-    }
     return 0;
 }
 
@@ -2197,30 +2142,13 @@ static ATTR_COLD long usb_audio_zc_ctl0(const char *ctl_args, char *out_msg, int
         }
     }
 
-    char msg[512];
+    char msg[384];
     struct kpm_sbuf sb = { .buf = msg, .cap = sizeof(msg), .len = 0 };
 
-    u64 zc_urbs = READ_ONCE(g_total_zc_urbs);
-    u64 zc_bytes = READ_ONCE(g_total_zc_bytes);
-    u64 splices = READ_ONCE(g_total_splices);
-    u64 sync_urbs = READ_ONCE(g_total_sync_urbs);
-    u32 active = READ_ONCE(g_active_slots);
-
-    for (u32 i = 0; i < KPM_MAX_SLOTS; i++) {
-        if (READ_ONCE(g_slots[i].substream)) {
-            zc_urbs   += g_slots[i].stat_zc_urbs;
-            zc_bytes  += g_slots[i].stat_zc_bytes;
-            splices   += g_slots[i].stat_wrap_splices;
-            sync_urbs += g_slots[i].stat_sync_urbs;
-        }
-    }
-
-    sbuf_puts(&sb, "usb_audio_zc v1.0.3: ready=");
+    sbuf_puts(&sb, "usb_audio_zc v1.1.0: ready=");
     sbuf_putu(&sb, READ_ONCE(g_ready));
     sbuf_puts(&sb, " active=");
-    sbuf_putu(&sb, active);
-    sbuf_puts(&sb, " opens=");
-    sbuf_putu(&sb, READ_ONCE(g_total_opens));
+    sbuf_putu(&sb, READ_ONCE(g_active_slots));
     sbuf_puts(&sb, " page=");
     sbuf_putu(&sb, g_off.page_size);
     sbuf_puts(&sb, " erst_mode=");
@@ -2233,21 +2161,6 @@ static ATTR_COLD long usb_audio_zc_ctl0(const char *ctl_args, char *out_msg, int
         sbuf_puts(&sb, "auto");
     else
         sbuf_putu(&sb, ov_ms);
-    u64 rejects = READ_ONCE(g_total_rejects);
-    if (rejects != 0ULL) {
-        sbuf_puts(&sb, " rejects=");
-        sbuf_putu(&sb, rejects);
-        sbuf_puts(&sb, "@");
-        sbuf_putu(&sb, READ_ONCE(g_last_reject_step));
-    }
-    sbuf_puts(&sb, "\nzc_urbs=");
-    sbuf_putu(&sb, zc_urbs);
-    sbuf_puts(&sb, " zc_bytes=");
-    sbuf_putu(&sb, zc_bytes);
-    sbuf_puts(&sb, " wrap_splices=");
-    sbuf_putu(&sb, splices);
-    sbuf_puts(&sb, " sync_urbs=");
-    sbuf_putu(&sb, sync_urbs);
 
     for (u32 i = 0; i < KPM_MAX_SLOTS; i++) {
         if (READ_ONCE(g_slots[i].substream)) {
@@ -2298,8 +2211,6 @@ static ATTR_COLD long usb_audio_zc_exit(void *reserved)
         g_shared_pages_base = NULL;
         g_shared_pages_bytes = 0UL;
     }
-    if (g_printk)
-        g_printk("usb_audio_zc: unloaded cleanly\n");
     return 0;
 }
 
