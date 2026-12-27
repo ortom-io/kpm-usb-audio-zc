@@ -11,7 +11,7 @@
 [![Release](https://img.shields.io/github/v/release/ortom-io/kpm-usb-audio-zc?style=flat-square&logo=github&color=238636)](https://github.com/ortom-io/kpm-usb-audio-zc/releases/latest)
 [![Arch](https://img.shields.io/badge/arch-ARM64-1f6feb?style=flat-square&logo=arm&logoColor=white)](#compatibility)
 [![Kernel](https://img.shields.io/badge/linux-5.10%20--%206.18%2B-8957e5?style=flat-square&logo=linux&logoColor=white)](#compatibility)
-[![Loaders](https://img.shields.io/badge/KPM-KPatch--Next%20%C2%B7%20APatch%20%C2%B7%20SukiSU-0e7490?style=flat-square)](#installation)
+[![Loaders](https://img.shields.io/badge/Formats-KPM%20%C2%B7%20LKM%20(.ko)-0e7490?style=flat-square)](#installation)
 [![License](https://img.shields.io/badge/license-GPL--2.0-d29922?style=flat-square)](LICENSE)
 
 **Zero-copy USB DAC audio, lock-free ALSA mmap, and xHCI interrupt coalescing for Android.**
@@ -23,7 +23,7 @@
 ---
 
 > [!NOTE]
-> **Opt-In & Fail-Closed:** `usb_audio_zc.kpm` activates only for playback streams that perform the `SNDRV_PCM_IOCTL_KPM_ZC` handshake (e.g. [`nlplayer-engine`](https://github.com/ortom-io/nlplayer-engine)). System Android audio, voice calls, capture streams, ADSP offload, and internal codecs remain untouched.
+> **Opt-In & Fail-Closed:** `usb_audio_zc` (both `.kpm` and `.ko`) activates only for playback streams that perform the `SNDRV_PCM_IOCTL_KPM_ZC` handshake (e.g. [`nlplayer-engine`](https://github.com/ortom-io/nlplayer-engine)). System Android audio, voice calls, capture streams, ADSP offload, and internal codecs remain untouched.
 
 ---
 
@@ -96,9 +96,10 @@ When an explicit UAC2 feedback endpoint (`SYNC IN`) is present, packet counts sn
 
 | Component | Supported Environments |
 | :--- | :--- |
-| **KPM Loaders** | **KPatch-Next**, **APatch**, **KernelPatch `0.11` – `0.14+`**, **SukiSU-Ultra**, **ReSukiSU** |
+| **KPM Format (`.kpm`)** | **KPatch-Next**, **APatch**, **KernelPatch `0.11` – `0.14+`**, **SukiSU-Ultra**, **ReSukiSU** (1 single binary across all kernels; works even under `MODULE_SIG_FORCE=y`) |
+| **LKM Format (`.ko`)** | **Temp-root (locked bootloader)**, **KernelSU LKM**, **Magisk** without patching `boot.img` — loaded via [`lkmloader`](https://github.com/maxsteeel/lkmloader), `ksud insmod`, or standard `insmod` (per-KMI builds for `5.10` – `6.18+`; uses native `aarch64_insn_patch_text` inline hooks — zero `kprobes` overhead in audio softirq, bit-identical hot path to KPM) |
 | **Linux Kernels** | Android GKI & custom ARM64 **`5.10`**, **`5.15`**, **`6.1`**, **`6.6`**, **`6.12`**, **`6.14 – 6.18+`** (`4 KB` & `16 KB` pages) |
-| **Kernel Security** | Clang CFI / KCFI, Full LTO, ARMv8.5 BTI, Shadow Call Stack (`-ffixed-x18`), `MODVERSIONS`, `MODULE_SIG_FORCE` |
+| **Kernel Security** | Clang CFI / KCFI, Full LTO, ARMv8.5 BTI, Shadow Call Stack (`x18`), `MODVERSIONS`, `STRICT_KERNEL_RWX` |
 | **USB Controllers** | **xHCI (`xhci-hcd` / DWC3):** Zero-Copy + Mmap Sync + BEI Coalescing.<br>**Legacy HCDs (`dwc2`, `musb`, `ehci`):** Zero-Copy + Mmap Sync (retains stock power-of-two URB packet counts). |
 | **USB DAC Modes** | UAC1 / UAC2 Asynchronous (`16.16` & `10.14`), Adaptive, Synchronous, Implicit Feedback. Automatically falls back to stock path on DSD DoP / bit-reverse, UAC Format Type II, `tx_length_quirk`, or vendor DSP offload. |
 
@@ -106,9 +107,11 @@ When an explicit UAC2 feedback endpoint (`SYNC IN`) is present, packet counts sn
 
 ## Installation
 
-Grab `usb_audio_zc.kpm` from [**Releases**](https://github.com/ortom-io/kpm-usb-audio-zc/releases/latest) or build from source.
+Choose **either** KPM (`usb_audio_zc.kpm`) **or** LKM (`usb_audio_zc-<kmi>.ko`) from [**Releases**](https://github.com/ortom-io/kpm-usb-audio-zc/releases/latest) — do not load both simultaneously (if a target is already inline-hooked, LKM fails closed with `-EBUSY`).
 
-### KPatch-Next (KernelSU-Next / Magisk)
+### Option A: KPM (Universal Single Binary)
+
+#### KPatch-Next (KernelSU-Next / Magisk)
 
 ```sh
 # Persistent load on boot
@@ -122,7 +125,7 @@ su -c "$KPATCH kpm load /data/adb/kp-next/kpm/usb_audio_zc.kpm"
 su -c "$KPATCH kpm ctl0 usb_audio_zc status"
 ```
 
-### APatch / SukiSU-Ultra / ReSukiSU
+#### APatch / SukiSU-Ultra / ReSukiSU
 
 * **Manager UI:** Open the **KPM** tab → **Load** (or **Embed**) → select `usb_audio_zc.kpm`.
 * **CLI:**
@@ -131,7 +134,7 @@ su -c "$KPATCH kpm ctl0 usb_audio_zc status"
   su -c "/data/adb/ap/bin/kpatch <SUPERKEY> kpm ctl0 usb_audio_zc status"
   ```
 
-### Runtime Control (`ctl0`)
+#### Runtime Control (`ctl0`)
 
 ```sh
 # Query module & active slot state
@@ -140,6 +143,38 @@ kpatch kpm ctl0 usb_audio_zc status
 # Override BEI URB window (6..15 ms) or reset to rate-adaptive auto (15/12/10 ms)
 kpatch kpm ctl0 usb_audio_zc ms=12
 kpatch kpm ctl0 usb_audio_zc ms=auto
+```
+
+### Option B: LKM (`.ko`, No `boot.img` Patching — Temp-Root / KSU LKM / Magisk)
+
+Pick the `.ko` matching your kernel KMI (`uname -r`, e.g. `android14-6.1` for `6.1.*-android14-*`):
+
+> [!NOTE]
+> Standard Google GKI 2.0 kernels disable `CONFIG_MODULE_SIG_FORCE`, allowing unsigned `.ko` modules to load on stock kernels (including temp-root with a locked bootloader). If your OEM kernel enforces `CONFIG_MODULE_SIG_FORCE=y`, use Option A (KPM).
+
+```sh
+# Recommended: lkmloader (auto-patches vermagic & pre-resolves kallsyms, works even without kprobes)
+su -c "/path/to/lkmloader /path/to/usb_audio_zc-android14-6.1.ko"
+
+# Or via KernelSU / APatch built-in insmod
+su -c "ksud insmod /path/to/usb_audio_zc-android14-6.1.ko"
+
+# Or standard insmod (on matching vermagic + CONFIG_KPROBES=y; or pass kallsyms_addr=0x...)
+su -c "insmod /path/to/usb_audio_zc.ko"
+```
+
+#### Runtime Control (`/sys/module/usb_audio_zc/parameters/`)
+
+```sh
+# Query module & active slot state (exact parity with KPM ctl0)
+su -c "cat /sys/module/usb_audio_zc/parameters/status"
+
+# Override BEI URB window (6..15 ms) or reset to rate-adaptive auto (15/12/10 ms)
+su -c "echo 12 > /sys/module/usb_audio_zc/parameters/target_ms"
+su -c "echo auto > /sys/module/usb_audio_zc/parameters/target_ms"
+
+# Unload cleanly (refuses with -EBUSY while an audio stream is active)
+su -c "rmmod usb_audio_zc"
 ```
 
 ---
@@ -190,6 +225,7 @@ if (armed) {
 | `KPM_ZC_FLAG_MMAP_SYNC` | `STATUS_NEW` & `CONTROL_NEW` shared pages available for `mmap` |
 | `KPM_ZC_FLAG_BEI_DEEP` | Coalesced `DATA OUT` xHCI `TRB_BEI` queue active |
 | `KPM_ZC_FLAG_SYNC_DEEP` | Coalesced `SYNC IN` telescoping UAC2 feedback active |
+| `KPM_ZC_FLAG_LKM` | Loaded via Linux LKM (`.ko`); cleared when loaded via KPM (`.kpm`) |
 | `page_size` | Kernel `PAGE_SIZE` (`4096` or `16384`) |
 | `queue_frames` | Maximum in-flight PCM frames across active `DATA OUT` URBs |
 | `rewind_guard_frames` | Recommended minimum `SNDRV_PCM_IOCTL_REWIND` guard (`3 × URB`) |
@@ -200,12 +236,18 @@ if (armed) {
 
 ## Building
 
-Requires **Android NDK** (`r26+` / `r28c`, auto-detected from `NDK_PATH` / `ANDROID_NDK_HOME` / `~/Android/Sdk/ndk`) and a host C compiler (`cc`) for tests:
+Both targets compile from the exact same shared core (`usb_audio_zc_core.c` + `kpm_scanner.h`):
 
 ```bash
+# 1. Universal KPM (requires Android NDK r26+/r28c)
 make          # Build freestanding usb_audio_zc.kpm
 make check    # Inspect ELF sections, relocations & undefined KP symbols
-make test     # Run multi-kernel AArch64 scanner & Zero-Copy simulation suite
+
+# 2. Linux LKM (.ko, requires matching kernel build tree or DDK container)
+make lkm KDIR=/path/to/kernel/out
+
+# 3. Host verification suite (4-kernel scanner, AArch64 inline-hook relocator & Zero-Copy sim)
+make test
 ```
 
 ## License

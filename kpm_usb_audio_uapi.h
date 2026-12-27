@@ -56,6 +56,7 @@ typedef uint64_t kpm_zc_u64;
 #define KPM_ZC_FLAG_BEI_DEEP        (1U << 4) /* Deep xHCI BEI DATA URB queue active */
 #define KPM_ZC_FLAG_SYNC_DEEP       (1U << 5) /* Coalesced xHCI BEI SYNC feedback active */
 #define KPM_ZC_FLAG_ERST_DEEP       (1U << 6) /* Multi-segment xHCI Event Ring (2048 TRBs) active */
+#define KPM_ZC_FLAG_LKM             (1U << 7) /* Loaded as Linux LKM (.ko); 0 = KPM (.kpm) */
 
 struct snd_kpm_zc_info {
     kpm_zc_u32 magic;               /* IN/OUT: KPM_ZC_MAGIC */

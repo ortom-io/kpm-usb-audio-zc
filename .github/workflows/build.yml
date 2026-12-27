@@ -1,0 +1,112 @@
+name: Build KPM & GKI LKMs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-kpm-and-test:
+    name: Build Universal KPM & Host Tests
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run host unit tests (scanner, inline-hook relocator & Zero-Copy sim)
+        run: make test
+
+      - name: Locate Android NDK
+        id: ndk
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK="$(find /usr/local/lib/android/sdk/ndk -maxdepth 2 -type f -name ndk-build 2>/dev/null | sort -V | tail -n 1 | xargs -r dirname)"
+          fi
+          [ -n "$NDK" ] || { echo "Android NDK not found" >&2; exit 1; }
+          echo "path=$NDK" >> "$GITHUB_OUTPUT"
+
+      - name: Build & audit usb_audio_zc.kpm
+        env:
+          NDK_PATH: ${{ steps.ndk.outputs.path }}
+        run: |
+          set -euo pipefail
+          make clean kpm
+          LLVM_BIN="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          KPM="usb_audio_zc.kpm"
+          HDR="$("$LLVM_BIN/llvm-readelf" -h -S "$KPM")"
+          echo "$HDR" | grep -q "Type:.*REL"
+          echo "$HDR" | grep -q "Machine:.*AArch64"
+          for sec in ".kpm.info" ".kpm.init" ".kpm.exit" ".kpm.ctl0" ".symtab"; do
+            echo "$HDR" | grep -qF "$sec"
+          done
+          if "$LLVM_BIN/llvm-objdump" -d "$KPM" | awk -F'\t' 'NF>=3 {print $2 "\t" $3}' | grep -qE '\b[xw]18\b|\b[qv][0-9]+\b|\b[ds][0-9]+,'; then
+            echo "FAIL: KPM violated -ffixed-x18 or -mgeneral-regs-only" >&2
+            exit 1
+          fi
+          BAD_RELOCS="$("$LLVM_BIN/llvm-readelf" -r "$KPM" | awk '/R_AARCH64_/ {print $3}' | sort -u | grep -vE '^R_AARCH64_(NONE|ABS64|ABS32|ABS16|PREL64|PREL32|PREL16|MOVW_.*|LD_PREL_LO19|ADR_PREL_LO21|ADR_PREL_PG_HI21(_NC)?|ADD_ABS_LO12_NC|LDST(8|16|32|64|128)_ABS_LO12_NC|TSTBR14|CONDBR19|JUMP26|CALL26)$' || true)"
+          [ -z "$BAD_RELOCS" ] || { echo "Unsupported KPM relocs: $BAD_RELOCS" >&2; exit 1; }
+          ls -lh "$KPM"
+
+      - name: Upload KPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usb_audio_zc-kpm
+          path: usb_audio_zc.kpm
+
+  build-lkm:
+    name: Build LKM (${{ matrix.kmi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18-kg5
+
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}
+      options: --privileged
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build & audit usb_audio_zc.ko
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*' || true
+          [ -n "${KDIR:-}" ] && [ -f "$KDIR/Makefile" ]
+          make -C "$KDIR" M="$PWD" ARCH=arm64 LLVM=1 LLVM_IAS=1 ${CROSS_COMPILE:+CROSS_COMPILE="$CROSS_COMPILE"} modules
+          mkdir -p artifacts
+          OUT="artifacts/usb_audio_zc-${{ matrix.kmi }}.ko"
+          install -Dm644 usb_audio_zc.ko "$OUT"
+          llvm-strip --strip-debug -R .BTF "$OUT"
+          if llvm-readelf -r "$OUT" | grep -q GOT; then
+            echo "FAIL: unsupported GOT relocations in $OUT" >&2
+            exit 1
+          fi
+          if llvm-objdump -d "$OUT" | awk -F'\t' 'NF>=3 {print $2 "\t" $3}' | grep -qE '\b[qv][0-9]+\b|\b[ds][0-9]+,'; then
+            echo "FAIL: FP/NEON instructions detected in $OUT" >&2
+            exit 1
+          fi
+          ls -lh "$OUT"
+
+      - name: Upload LKM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usb_audio_zc-${{ matrix.kmi }}
+          path: artifacts/usb_audio_zc-${{ matrix.kmi }}.ko

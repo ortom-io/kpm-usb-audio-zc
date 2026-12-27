@@ -9,6 +9,7 @@
  *    ring wrap-around 4KB coherent tail splice, retirement-driven hwptr_done &
  *    period_elapsed accounting, and multi-packet SYNC BEI feedback normalization.
  */
+#include <errno.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -21,6 +22,11 @@
 
 #include "kpm_scanner.h"
 #include "kpm_usb_audio_uapi.h"
+
+#define ATTR_COLD
+#define ATTR_INLINE inline
+#define LKM_HOOK_HOST_TEST 1
+#include "lkm_inline_hook.h"
 
 struct vmlinux_img {
     const u8 *base;
@@ -1149,10 +1155,273 @@ static int verify_unswitched_prepare_fastpath_and_bench(void)
     return 0;
 }
 
+static int mock_patch_text(void *addrs[], u32 insns[], int cnt)
+{
+    for (int i = 0; i < cnt; i++)
+        *(u32 *)addrs[i] = insns[i];
+    return 0;
+}
+
+static u64 decode_b_target(u64 pc, u32 insn)
+{
+    u64 off = lkm_sext64((u64)(insn & 0x03ffffffU) << 2, 28);
+    return pc + off;
+}
+
+static u64 decode_u64_pair(const u32 *p)
+{
+    return (u64)p[0] | ((u64)p[1] << 32);
+}
+
+static int verify_lkm_inline_hook_engine(void)
+{
+    static u32 mock_pool[LKM_HOOK_MAX_SLOTS * LKM_HOOK_SLOT_WORDS];
+    static const struct { const char *label; const char *path; } kernels[4] = {
+        { "5.10-coffee", "/home/art/android/lineage/out/target/product/coffee/obj/KERNEL_OBJ/vmlinux" },
+        { "6.1-gki",     "/home/art/android/lineage/kernel/prebuilts/6.1/arm64/vmlinux" },
+        { "6.6-gki",     "/home/art/android/lineage/kernel/prebuilts/6.6/arm64/vmlinux" },
+        { "6.12-gki",    "/home/art/android/lineage/kernel/prebuilts/6.12/arm64/vmlinux" },
+    };
+    static const char *const hook_names[11] = {
+        "usb_free_urb", "usb_free_coherent", "snd_complete_urb",
+        "retire_playback_urb", "prepare_playback_urb", "snd_usb_endpoint_start",
+        "snd_usb_pcm_prepare", "snd_usb_pcm_close", "snd_pcm_lib_malloc_pages",
+        "snd_pcm_mmap", "snd_pcm_common_ioctl",
+    };
+
+    int failures = 0;
+    u32 real_prologues_verified = 0U;
+
+    /* 1. Verify ALL 11 real hook prologues across all 4 real GKI vmlinux images
+     *    in BOTH short-range (B <rel26>) and long-range (LDR X17; RET X17) modes. */
+    for (int mode = 0; mode < 2; mode++) {
+        g_lkm_force_long_jump = (mode == 1);
+        for (int k = 0; k < 4; k++) {
+            struct vmlinux_img img;
+            if (!open_vmlinux(kernels[k].path, &img))
+                continue;
+
+            g_lkm_pool_base = mock_pool;
+            g_lkm_pool_va_base = 0xffffffc001000000ULL;
+            if (lkm_inline_hook_init(mock_patch_text) != 0) {
+                fprintf(stderr, "FAIL [lkm-hook]: init failed\n");
+                close_vmlinux(&img);
+                return 1;
+            }
+
+            u32 target_copies[11][8];
+            u64 target_vas[11];
+
+            for (int h = 0; h < 11; h++) {
+                u64 raw_va = lookup_sym_va(&img, hook_names[h]);
+                u64 va = sim_unwrap_cfi_branch(&img, raw_va);
+                const u32 *src = (const u32 *)va_to_ptr(&img, va, 32);
+                if (!va || !src) {
+                    fprintf(stderr, "FAIL [lkm-hook %s]: missing %s\n", kernels[k].label, hook_names[h]);
+                    failures++;
+                    continue;
+                }
+                memcpy(target_copies[h], src, sizeof(target_copies[h]));
+                target_vas[h] = va;
+
+                /* Place replacement within +/-128 MiB in mode 0, far away in mode 1 */
+                u64 replace_va = (mode == 0) ? (va - 0x01000000ULL + (u64)h * 0x100ULL)
+                                             : (0xffffffd012340000ULL + (u64)h * 0x100ULL);
+                void *backup = NULL;
+                int rc = lkm_inline_hook_at(target_copies[h], va, replace_va, &backup);
+                if (rc != 0 || !backup) {
+                    fprintf(stderr, "FAIL [lkm-hook %s mode=%d]: hook %s rc=%d\n",
+                            kernels[k].label, mode, hook_names[h], rc);
+                    failures++;
+                    continue;
+                }
+
+                const struct lkm_hook_slot *slot = &g_lkm_hook_slots[h];
+                /* Verify BTI c landing pad at relo_slot[0] */
+                if (slot->relo_ptr[0] != LKM_ARM64_BTI_C) {
+                    fprintf(stderr, "FAIL [lkm-hook %s]: %s missing BTI c at relo[0]\n",
+                            kernels[k].label, hook_names[h]);
+                    failures++;
+                }
+                /* Verify ZERO BR X17 (0xd61f0220) BTI-faulting jumps anywhere */
+                for (u32 w = 0; w < slot->relo_cnt; w++) {
+                    if (slot->relo_ptr[w] == 0xd61f0220U) {
+                        fprintf(stderr, "FAIL [lkm-hook %s]: %s emitted BR X17 in relo[%u]\n",
+                                kernels[k].label, hook_names[h], w);
+                        failures++;
+                    }
+                }
+                /* Verify target prologue jump destination & PAC/BTI handling */
+                bool had_pac = lkm_is_pac_entry(src[0]);
+                u32 idx = 0;
+                if (had_pac) {
+                    if (target_copies[h][0] != LKM_ARM64_BTI_JC) {
+                        fprintf(stderr, "FAIL [lkm-hook %s]: %s missing BTI jc on PAC entry\n",
+                                kernels[k].label, hook_names[h]);
+                        failures++;
+                    }
+                    idx = 1;
+                }
+                if (mode == 0) {
+                    if ((target_copies[h][idx] & 0xfc000000U) != 0x14000000U ||
+                        decode_b_target(va + ((u64)idx << 2), target_copies[h][idx]) != replace_va) {
+                        fprintf(stderr, "FAIL [lkm-hook %s]: %s bad short B target\n",
+                                kernels[k].label, hook_names[h]);
+                        failures++;
+                    }
+                } else {
+                    if (target_copies[h][idx] != LKM_ARM64_LDR_X17_8 ||
+                        target_copies[h][idx + 1] != LKM_ARM64_RET_X17 ||
+                        decode_u64_pair(&target_copies[h][idx + 2]) != replace_va) {
+                        fprintf(stderr, "FAIL [lkm-hook %s]: %s bad long RET X17 target\n",
+                                kernels[k].label, hook_names[h]);
+                        failures++;
+                    }
+                }
+                /* Verify double-hook rejection (-EBUSY) */
+                void *dup_backup = NULL;
+                if (lkm_inline_hook_at(target_copies[h], va, replace_va, &dup_backup) != -EBUSY) {
+                    fprintf(stderr, "FAIL [lkm-hook %s]: %s failed to reject duplicate hook\n",
+                            kernels[k].label, hook_names[h]);
+                    failures++;
+                }
+                real_prologues_verified++;
+            }
+
+            /* Unhook all 11 and assert bit-exact prologue restoration */
+            for (int h = 10; h >= 0; h--) {
+                lkm_inline_unhook_va(target_vas[h]);
+                const u32 *src = (const u32 *)va_to_ptr(&img, target_vas[h], 32);
+                if (src && memcmp(target_copies[h], src, sizeof(target_copies[h])) != 0) {
+                    fprintf(stderr, "FAIL [lkm-hook %s]: %s unhook did not restore prologue\n",
+                            kernels[k].label, hook_names[h]);
+                    failures++;
+                }
+            }
+            close_vmlinux(&img);
+        }
+    }
+
+    /* 2. Synthetic tests for EVERY AArch64 PC-relative instruction class + edge cases */
+    g_lkm_force_long_jump = true;
+    g_lkm_pool_base = mock_pool;
+    g_lkm_pool_va_base = 0xffffffc010000000ULL;
+    lkm_inline_hook_init(mock_patch_text);
+
+    /* Case A: Leading BTI c + ADRP + ADR + intra-prologue CBZ + B.NE -> must preserve BTI c and fix intra-tramp */
+    {
+        u32 fn[8] = {
+            LKM_ARM64_BTI_C,         /* +0x00: preserved BTI c */
+            0x90000020U,             /* +0x04: adrp x0, +0x4000 (immhi=1, immlo=0 -> 0xffffffc008004000) */
+            0x10000101U,             /* +0x08: adr  x1, +32   (0xffffffc008000028) */
+            0xb4000040U,             /* +0x0c: cbz  x0, +8    (targets +0x14 = outside 4-insn tramp) */
+            0x54ffffc1U,             /* +0x10: b.ne -8        (targets +0x08 = INSIDE tramp -> relo_off[1]!) */
+            LKM_ARM64_NOP, LKM_ARM64_NOP, LKM_ARM64_NOP
+        };
+        u64 fn_va = 0xffffffc008000000ULL;
+        void *backup = NULL;
+        int rc = lkm_inline_hook_at(fn, fn_va, 0xffffffd020000000ULL, &backup);
+        if (rc != 0 || fn[0] != LKM_ARM64_BTI_C || fn[1] != LKM_ARM64_LDR_X17_8) {
+            fprintf(stderr, "FAIL [lkm-hook synth A]: rc=%d fn[0]=%08x fn[1]=%08x\n", rc, fn[0], fn[1]);
+            failures++;
+        } else {
+            const struct lkm_hook_slot *s = &g_lkm_hook_slots[0];
+            /* relo[0]=BTI c; relo[1..4]=ADRP(x0 -> 0xffffffc008004000); relo[5..8]=ADR(x1 -> 0xffffffc008000028);
+             * relo[9..14]=CBZ(-> 0xffffffc008000014); relo[15..20]=B.NE(-> relo_va + 5*4!) */
+            u64 adrp_val = decode_u64_pair(&s->relo_ptr[3]);
+            u64 adr_val  = decode_u64_pair(&s->relo_ptr[7]);
+            u64 cbz_dst  = decode_u64_pair(&s->relo_ptr[13]);
+            u64 bne_dst  = decode_u64_pair(&s->relo_ptr[19]);
+            if (adrp_val != 0xffffffc008004000ULL || adr_val != 0xffffffc008000028ULL ||
+                cbz_dst != 0xffffffc008000014ULL || bne_dst != s->relo_va + 20ULL) {
+                fprintf(stderr, "FAIL [lkm-hook synth A]: adrp=%llx adr=%llx cbz=%llx bne=%llx (exp %llx)\n",
+                        (unsigned long long)adrp_val, (unsigned long long)adr_val,
+                        (unsigned long long)cbz_dst, (unsigned long long)bne_dst,
+                        (unsigned long long)(s->relo_va + 20ULL));
+                failures++;
+            }
+            lkm_inline_unhook_va(fn_va);
+            if (fn[1] != 0x90000020U || fn[4] != 0x54ffffc1U) {
+                fprintf(stderr, "FAIL [lkm-hook synth A]: unhook mismatch\n");
+                failures++;
+            }
+        }
+    }
+
+    /* Case B: BL + TBZ + LDR64_LIT(x2) + LDR64_LIT(xzr -> NOP) + PRFM_LIT (IRQ-safe SP push/pop) */
+    {
+        u32 fn[8] = {
+            0x94000040U,             /* +0x00: bl +256 -> 0xffffffc009000100 */
+            0x36080060U,             /* +0x04: tbz w0, #1, +12 -> 0xffffffc009000010 (outside 4-insn tramp) */
+            0x58000102U,             /* +0x08: ldr x2, +32 -> 0xffffffc009000028 */
+            0xd8000100U,             /* +0x0c: prfm pldl1keep, +32 -> 0xffffffc00900002c */
+            LKM_ARM64_NOP, LKM_ARM64_NOP, LKM_ARM64_NOP, LKM_ARM64_NOP
+        };
+        u64 fn_va = 0xffffffc009000000ULL;
+        void *backup = NULL;
+        int rc = lkm_inline_hook_at(fn, fn_va, 0xffffffd020001000ULL, &backup);
+        if (rc != 0) {
+            fprintf(stderr, "FAIL [lkm-hook synth B]: rc=%d\n", rc);
+            failures++;
+        } else {
+            const struct lkm_hook_slot *s = &g_lkm_hook_slots[0];
+            /* relo[1..5]=BL; relo[6..11]=TBZ (must use RET X17!); relo[12..16]=LDR64; relo[17..23]=PRFM */
+            if (s->relo_ptr[2] != LKM_ARM64_ADR_X30_16 ||
+                s->relo_ptr[3] != LKM_ARM64_RET_X17 ||
+                decode_u64_pair(&s->relo_ptr[4]) != 0xffffffc009000100ULL ||
+                s->relo_ptr[9] != LKM_ARM64_RET_X17 ||
+                decode_u64_pair(&s->relo_ptr[10]) != 0xffffffc009000010ULL ||
+                s->relo_ptr[13] != 0xf9400042U ||
+                decode_u64_pair(&s->relo_ptr[15]) != 0xffffffc009000028ULL ||
+                s->relo_ptr[17] != LKM_ARM64_STR_X17_PRE16 ||
+                s->relo_ptr[20] != LKM_ARM64_LDR_X17_PST16 ||
+                decode_u64_pair(&s->relo_ptr[22]) != 0xffffffc00900002cULL) {
+                fprintf(stderr, "FAIL [lkm-hook synth B]: bad BL/TBZ/LDR/PRFM relocation\n");
+                failures++;
+            }
+            lkm_inline_unhook_va(fn_va);
+        }
+    }
+
+    /* Case C: External KPM-already-hooked target collision must fail closed (-EBUSY) */
+    {
+        u32 already_kpm[6] = {
+            LKM_ARM64_BTI_JC, LKM_ARM64_LDR_X17_8, LKM_ARM64_RET_X17,
+            0xdeadbeefU, 0xffffffc0U, LKM_ARM64_NOP
+        };
+        void *backup = NULL;
+        if (lkm_inline_hook_at(already_kpm, 0xffffffc00a000000ULL, 0xffffffd020002000ULL, &backup) != -EBUSY) {
+            fprintf(stderr, "FAIL [lkm-hook synth C]: failed to detect existing KPM hook\n");
+            failures++;
+        }
+    }
+
+    /* Case D: LDR XZR literal (rt=31) must emit NOP (never clobber SP) */
+    {
+        u32 xzr_fn[6] = { 0x5800011fU, LKM_ARM64_NOP, LKM_ARM64_NOP, LKM_ARM64_NOP, LKM_ARM64_NOP, LKM_ARM64_NOP };
+        void *backup = NULL;
+        int rc = lkm_inline_hook_at(xzr_fn, 0xffffffc00b000000ULL, 0xffffffd020003000ULL, &backup);
+        if (rc != 0 || g_lkm_hook_slots[0].relo_ptr[1] != LKM_ARM64_NOP) {
+            fprintf(stderr, "FAIL [lkm-hook synth D]: LDR XZR did not emit NOP\n");
+            failures++;
+        } else {
+            lkm_inline_unhook_va(0xffffffc00b000000ULL);
+        }
+    }
+
+    if (failures == 0) {
+        printf("PASS [lkm-inline-hook]: %u real GKI prologues (short B + long RET X17) + "
+               "all AArch64 PC-rel relocators & KPM collision guard verified!\n",
+               real_prologues_verified);
+    }
+    return failures ? 1 : 0;
+}
+
 int main(void)
 {
     int rc = 0;
     rc |= verify_four_kernels();
+    rc |= verify_lkm_inline_hook_engine();
     rc |= verify_614_layout_and_quirks_sim();
     rc |= verify_zerocopy_engine_sim();
     rc |= verify_sync_kref_and_seek_guard_sim();

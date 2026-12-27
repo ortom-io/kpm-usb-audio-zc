@@ -24,22 +24,36 @@ typedef u64 dma_addr_t;
 typedef u32 gfp_t;
 typedef _Bool bool;
 
+#ifndef true
 #define true  1
+#endif
+#ifndef false
 #define false 0
+#endif
+#ifndef NULL
 #define NULL  ((void *)0)
+#endif
 
+#ifndef likely
 #define likely(x)       __builtin_expect(!!(x), 1)
+#endif
+#ifndef unlikely
 #define unlikely(x)     __builtin_expect(!!(x), 0)
+#endif
 
-#define ATTR_COLD       __attribute__((cold, section(".text.cold")))
-#define ATTR_HOT        __attribute__((hot, section(".text.hot")))
-#define ATTR_NOINLINE   __attribute__((noinline))
-#define ATTR_INLINE     __attribute__((always_inline)) inline
-#define ATTR_ALIGNED(n) __attribute__((aligned(n)))
+#define ATTR_COLD       __attribute__((__cold__, __section__(".text.cold")))
+#define ATTR_HOT        __attribute__((__hot__, __section__(".text.hot")))
+#define ATTR_NOINLINE   __attribute__((__noinline__))
+#define ATTR_INLINE     __attribute__((__always_inline__)) inline
+#define ATTR_ALIGNED(n) __attribute__((__aligned__(n)))
 #define ATTR_MAY_ALIAS  __attribute__((__may_alias__))
 
+#ifndef READ_ONCE
 #define READ_ONCE(x)    (*(const volatile __typeof__(x) *)&(x))
+#endif
+#ifndef WRITE_ONCE
 #define WRITE_ONCE(x,v) (*(volatile __typeof__(x) *)&(x) = (v))
+#endif
 
 /* Standard Linux errno values */
 #define EPERM       1
@@ -60,8 +74,12 @@ typedef _Bool bool;
 #define ECONNRESET  104
 #define ESHUTDOWN   108
 
+#ifndef MAX_ERRNO
 #define MAX_ERRNO   4095UL
+#endif
+#ifndef IS_ERR_VALUE
 #define IS_ERR_VALUE(x) unlikely((unsigned long)(void *)(x) >= (unsigned long)-MAX_ERRNO)
+#endif
 static ATTR_INLINE bool IS_ERR(const void *ptr)
 {
     return IS_ERR_VALUE((unsigned long)ptr);
@@ -71,6 +89,9 @@ static ATTR_INLINE long PTR_ERR(const void *ptr)
     return (long)ptr;
 }
 
+typedef unsigned long (*kp_kallsyms_lookup_fn_t)(const char *name);
+
+#ifndef ZC_BUILD_LKM
 /* KernelPatch module info & lifecycle sections (SukiSU INFO cap <= 256B, version <= 11B) */
 #define KPM_INFO(name, info, limit) \
     _Static_assert(sizeof(info) <= (limit), "KPM info field exceeds loader limit"); \
@@ -118,8 +139,6 @@ extern int compat_copy_to_user(void *to, const void *from, int len);
  */
 extern const u64 kallsyms_lookup_name;
 
-typedef unsigned long (*kp_kallsyms_lookup_fn_t)(const char *name);
-
 static ATTR_INLINE uintptr_t kp_resolve_dual_sym(const volatile u64 *sym_slot)
 {
     uintptr_t raw = (uintptr_t)sym_slot;
@@ -130,5 +149,6 @@ static ATTR_INLINE uintptr_t kp_resolve_dual_sym(const volatile u64 *sym_slot)
         return (uintptr_t)deref;
     return raw;
 }
+#endif /* !ZC_BUILD_LKM */
 
 #endif /* KPM_USB_AUDIO_KP_SDK_H */

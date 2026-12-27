@@ -1,3 +1,12 @@
 *.o
 *.kpm
+*.ko
+*.mod
+*.mod.c
+usb_audio_zc.lds
+.*.cmd
+.*.d
+.tmp_versions/
+modules.order
+Module.symvers
 test_kpm_scanner
