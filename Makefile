@@ -18,7 +18,7 @@ OBJ            := kpm_usb_audio.o
 
 CFLAGS := \
 	-std=gnu11 -O3 -Wall -Wextra -Werror \
-	-ffreestanding -fno-builtin -fno-PIC -fno-PIE -fno-common \
+	-ffreestanding -fno-builtin -fno-strict-aliasing -fno-PIC -fno-PIE -fno-common \
 	-fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-fno-jump-tables -fno-semantic-interposition -fvisibility=hidden \
 	-ffixed-x18 -mgeneral-regs-only -mno-outline-atomics -mbranch-protection=none \
@@ -39,7 +39,7 @@ check: $(TARGET)
 	$(READELF) -h -S -r -s $(TARGET)
 
 test: $(TARGET)
-	cc -O3 -Wall -Wextra -Werror test_scanner.c -o /tmp/test_kpm_scanner
+	cc -O3 -fno-strict-aliasing -Wall -Wextra -Werror test_scanner.c -o /tmp/test_kpm_scanner
 	/tmp/test_kpm_scanner
 	rm -f /tmp/test_kpm_scanner
 

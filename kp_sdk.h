@@ -36,6 +36,7 @@ typedef _Bool bool;
 #define ATTR_NOINLINE   __attribute__((noinline))
 #define ATTR_INLINE     __attribute__((always_inline)) inline
 #define ATTR_ALIGNED(n) __attribute__((aligned(n)))
+#define ATTR_MAY_ALIAS  __attribute__((__may_alias__))
 
 #define READ_ONCE(x)    (*(const volatile __typeof__(x) *)&(x))
 #define WRITE_ONCE(x,v) (*(volatile __typeof__(x) *)&(x) = (v))

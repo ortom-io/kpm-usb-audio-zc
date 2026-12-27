@@ -30,7 +30,7 @@
 #include "kpm_usb_audio_uapi.h"
 
 KPM_NAME("usb_audio_zc");
-KPM_VERSION("1.2.3");
+KPM_VERSION("1.2.4");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("NLPlayer");
 KPM_DESCRIPTION("Hardware Zero-Copy USB Audio, Lock-Free Mmap Sync & Telescoping BEI");
@@ -64,7 +64,12 @@ struct usb_iso_pkt_desc {
     s32 status;
 };
 
-/* Minimal freestanding memory & formatting primitives (-fno-builtin safe) */
+/* Aliasing-safe word types for freestanding memory primitives */
+typedef u16 ATTR_MAY_ALIAS kpm_alias_u16;
+typedef u32 ATTR_MAY_ALIAS kpm_alias_u32;
+typedef u64 ATTR_MAY_ALIAS kpm_alias_u64;
+
+/* Minimal freestanding memory & formatting primitives (-fno-builtin & TBAA safe) */
 static ATTR_INLINE void kpm_memzero(void *dst, size_t n)
 {
     u8 *d = (u8 *)dst;
@@ -72,7 +77,7 @@ static ATTR_INLINE void kpm_memzero(void *dst, size_t n)
         *d++ = 0;
         n--;
     }
-    u64 *d64 = (u64 *)d;
+    kpm_alias_u64 *d64 = (kpm_alias_u64 *)d;
     while (n >= 8UL) {
         *d64++ = 0;
         n -= 8UL;
@@ -90,16 +95,16 @@ static ATTR_INLINE void kpm_memcpy(void *__restrict__ dst, const void *__restric
 
     if ((align_or & 7UL) == 0UL) {
         while (n >= 16UL) {
-            u64 v0 = ((const u64 *)s)[0];
-            u64 v1 = ((const u64 *)s)[1];
-            ((u64 *)d)[0] = v0;
-            ((u64 *)d)[1] = v1;
+            u64 v0 = ((const kpm_alias_u64 *)s)[0];
+            u64 v1 = ((const kpm_alias_u64 *)s)[1];
+            ((kpm_alias_u64 *)d)[0] = v0;
+            ((kpm_alias_u64 *)d)[1] = v1;
             s += 16;
             d += 16;
             n -= 16;
         }
         if (n & 8UL) {
-            *(u64 *)d = *(const u64 *)s;
+            *(kpm_alias_u64 *)d = *(const kpm_alias_u64 *)s;
             s += 8;
             d += 8;
             n -= 8;
@@ -107,10 +112,10 @@ static ATTR_INLINE void kpm_memcpy(void *__restrict__ dst, const void *__restric
     } else if ((align_or & 3UL) == 0UL) {
         /* 4B-aligned fast path (e.g. S16_LE stereo 20B packets -> 8B ldp/stp w pairs) */
         while (n >= 8UL) {
-            u32 v0 = ((const u32 *)s)[0];
-            u32 v1 = ((const u32 *)s)[1];
-            ((u32 *)d)[0] = v0;
-            ((u32 *)d)[1] = v1;
+            u32 v0 = ((const kpm_alias_u32 *)s)[0];
+            u32 v1 = ((const kpm_alias_u32 *)s)[1];
+            ((kpm_alias_u32 *)d)[0] = v0;
+            ((kpm_alias_u32 *)d)[1] = v1;
             s += 8;
             d += 8;
             n -= 8;
@@ -118,10 +123,10 @@ static ATTR_INLINE void kpm_memcpy(void *__restrict__ dst, const void *__restric
     } else if ((align_or & 1UL) == 0UL) {
         /* 2B-aligned fast path (e.g. S24_3LE stereo 6B stride -> 4B paired u16 loads/stores) */
         while (n >= 4UL) {
-            u16 v0 = ((const u16 *)s)[0];
-            u16 v1 = ((const u16 *)s)[1];
-            ((u16 *)d)[0] = v0;
-            ((u16 *)d)[1] = v1;
+            u16 v0 = ((const kpm_alias_u16 *)s)[0];
+            u16 v1 = ((const kpm_alias_u16 *)s)[1];
+            ((kpm_alias_u16 *)d)[0] = v0;
+            ((kpm_alias_u16 *)d)[1] = v1;
             s += 4;
             d += 4;
             n -= 4;
@@ -129,13 +134,13 @@ static ATTR_INLINE void kpm_memcpy(void *__restrict__ dst, const void *__restric
     }
 
     if ((align_or & 3UL) == 0UL && (n & 4UL)) {
-        *(u32 *)d = *(const u32 *)s;
+        *(kpm_alias_u32 *)d = *(const kpm_alias_u32 *)s;
         s += 4;
         d += 4;
         n -= 4;
     }
     if ((align_or & 1UL) == 0UL && (n & 2UL)) {
-        *(u16 *)d = *(const u16 *)s;
+        *(kpm_alias_u16 *)d = *(const kpm_alias_u16 *)s;
         s += 2;
         d += 2;
         n -= 2;
@@ -455,7 +460,7 @@ kpm_splice_wrap_tail(u8 *__restrict__ ring_vaddr, u32 buffer_bytes,
  *     7.5 insns & 0.5 branches/packet, 0 wrap/clamp branches, 0 stack spills in loop).
  */
 static ATTR_HOT ATTR_NOINLINE int
-kpm_prepare_playback_urb_zc(struct kpm_runtime *__restrict__ rt,
+kpm_prepare_playback_urb_zc(const struct kpm_runtime *rt,
                             struct kpm_zc_slot *__restrict__ slot,
                             void *__restrict__ subs,
                             void *__restrict__ urb,
@@ -495,13 +500,13 @@ kpm_prepare_playback_urb_zc(struct kpm_runtime *__restrict__ rt,
     if (likely(has_sync && !fill_max && !implicit_fb)) {
         step = READ_ONCE(*(u32 *)((u8 *)ep + off->ep_freqm)) << slot->datainterval;
         const u32 max_step_counts = (u32)(((u64)step + 0xffffULL) >> 16);
+        /* 99.75% fast path: pure register-only 2x-unrolled loop (0 wrap/clamp branches) */
         if (likely(loop_packs > 0U && max_step_counts <= maxframes &&
                    sub_off < buffer_bytes &&
                    ((u64)loop_packs * (u64)(max_step_counts * stride)) <
                        (u64)(buffer_bytes - sub_off))) {
-            /* 99.75% fast path: pure register-only 2x-unrolled loop (0 wrap/clamp branches) */
             const u32 start_off = sub_off;
-            struct usb_iso_pkt_desc *__restrict__ d = desc;
+            struct usb_iso_pkt_desc *d = desc;
             u32 pairs = loop_packs >> 1;
             while (pairs != 0U) {
                 u32 ph0 = (phase & 0xffffU) + step;
@@ -636,7 +641,7 @@ static ATTR_HOT int hook_prepare_playback_urb(void *subs, void *urb, unsigned lo
  * Frameless fast-exit dispatcher + single-cache-line URB retirement accounting.
  */
 static ATTR_HOT ATTR_NOINLINE void
-kpm_retire_playback_urb_zc(struct kpm_runtime *__restrict__ rt,
+kpm_retire_playback_urb_zc(const struct kpm_runtime *rt,
                            struct kpm_zc_slot *__restrict__ slot,
                            void *__restrict__ subs,
                            void *__restrict__ urb)
@@ -733,7 +738,7 @@ static ATTR_INLINE u32 kpm_median3_u32(u32 a, u32 b, u32 c)
  *      telescoping boxcar summation into iso_frame_desc[0] / *(u32 *)transfer_buffer.
  */
 static ATTR_HOT ATTR_NOINLINE void
-kpm_complete_sync_urb_zc(struct kpm_runtime *__restrict__ rt,
+kpm_complete_sync_urb_zc(const struct kpm_runtime *rt,
                          struct kpm_zc_slot *__restrict__ slot,
                          void *__restrict__ ep,
                          void *__restrict__ urb)
@@ -2163,7 +2168,7 @@ static ATTR_COLD long usb_audio_zc_ctl0(const char *ctl_args, char *out_msg, int
     char msg[384];
     struct kpm_sbuf sb = { .buf = msg, .cap = sizeof(msg), .len = 0 };
 
-    sbuf_puts(&sb, "usb_audio_zc v1.2.3: ready=");
+    sbuf_puts(&sb, "usb_audio_zc v1.2.4: ready=");
     sbuf_putu(&sb, READ_ONCE(g_rt.ready));
     sbuf_puts(&sb, " active=");
     sbuf_putu(&sb, READ_ONCE(g_rt.active_slots));
