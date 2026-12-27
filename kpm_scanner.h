@@ -32,10 +32,38 @@ typedef int64_t s64;
 #define KPM_OFF_INVALID 0xffffffffU
 
 struct kpm_offsets {
+    /* --- Cache line 0 (64 B): steady-state Async HI_SOFTIRQ hot offsets --- */
+    u32 urb_context;
+    u32 urb_status;
+    u32 urb_transfer_buffer;
+    u32 urb_transfer_dma;
+    u32 urb_transfer_buffer_length;
+    u32 urb_number_of_packets;
+    u32 urb_iso_frame_desc;
+    u32 ctx_ep;
+    u32 ctx_index;
+    u32 ep_freqm;
+    u32 ep_phase;
+    u32 ep_skip_packets;
+    u32 subs_lock;
+    u32 subs_hwptr_done;
+    u32 subs_transfer_done;
+    u32 subs_running_byte;
+
+    /* --- Cache line 1 head: secondary HI_SOFTIRQ offsets (6.x / implicit-fb / adaptive) --- */
+    u32 is_6x_usb;
+    u32 subs_period_elapsed_pending;
+    u32 subs_inflight_bytes;
+    u32 subs_last_delay;
+    u32 ctx_queued;
+    u32 ctx_packets;
+    u32 ctx_packet_size;
+    u32 ep_sample_accum;
+
+    /* --- Cold setup / ioctl / mmap / prepare offsets --- */
     u32 page_shift;
     u32 page_size;
     u32 has_rt_state_0;
-    u32 is_6x_usb;
 
     /* struct file / struct snd_pcm_file / struct vm_area_struct */
     u32 file_private_data;
@@ -77,17 +105,10 @@ struct kpm_offsets {
     u32 subs_direction;
     u32 subs_cur_audiofmt;
     u32 subs_quirk_byte;
-    u32 subs_running_byte;
-    u32 subs_period_elapsed_pending;
     u32 subs_buffer_bytes;
-    u32 subs_inflight_bytes;
-    u32 subs_hwptr_done;
-    u32 subs_transfer_done;
     u32 subs_frame_limit;
     u32 subs_data_ep;
     u32 subs_sync_ep;
-    u32 subs_lock;
-    u32 subs_last_delay;
     u32 subs_trigger_tstamp;
     u32 fmt_type;
     u32 fmt_dsd_dop;
@@ -105,12 +126,9 @@ struct kpm_offsets {
     u32 ep_packsize0;
     u32 ep_packsize1;
     u32 ep_sample_rem;
-    u32 ep_sample_accum;
     u32 ep_pps;
     u32 ep_freqn;
-    u32 ep_freqm;
     u32 ep_freqmax;
-    u32 ep_phase;
     u32 ep_maxpacksize;
     u32 ep_maxframesize;
     u32 ep_max_urb_packs;
@@ -120,29 +138,15 @@ struct kpm_offsets {
     u32 ep_datainterval;
     u32 ep_syncinterval;
     u32 ep_stride;
-    u32 ep_skip_packets;
     u32 ep_implicit_fb;
 
-    /* struct snd_urb_ctx & struct urb */
+    /* struct snd_urb_ctx & struct urb (cold setup) */
     u32 ctx_urb;
     u32 ctx_buffer_size;
-    u32 ctx_ep;
-    u32 ctx_index;
-    u32 ctx_packets;
-    u32 ctx_queued;
-    u32 ctx_packet_size;
-
     u32 urb_pipe;
-    u32 urb_status;
     u32 urb_transfer_flags;
-    u32 urb_transfer_buffer;
-    u32 urb_transfer_dma;
-    u32 urb_transfer_buffer_length;
-    u32 urb_number_of_packets;
     u32 urb_interval;
-    u32 urb_context;
     u32 urb_complete;
-    u32 urb_iso_frame_desc;
 };
 
 struct kpm_scan_inputs {

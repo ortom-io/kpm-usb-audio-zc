@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "kpm_scanner.h"
@@ -146,10 +147,10 @@ static u64 sim_unwrap_cfi_branch(const struct vmlinux_img *img, u64 addr)
         if (insn == 0xd503201fU || (insn & 0xffffff3fU) == 0xd503241fU)
             continue;
         if ((insn & 0xfc000000U) == 0x14000000U) {
-            s64 imm26 = (s64)(insn & 0x03ffffffU);
-            if (imm26 & 0x02000000LL)
-                imm26 -= 0x04000000LL;
-            return (u64)((s64)pc + (imm26 << 2));
+            u64 imm26 = (u64)(insn & 0x03ffffffU);
+            if (imm26 & 0x02000000ULL)
+                imm26 |= ~0x03ffffffULL;
+            return pc + (imm26 << 2);
         }
         break;
     }
@@ -815,6 +816,339 @@ static int verify_telescoping_sync_and_lockstep_sim(void)
     return 0;
 }
 
+struct bench_iso_desc {
+    u32 offset;
+    u32 length;
+    u32 actual_length;
+    s32 status;
+};
+
+static __attribute__((noinline)) u32
+sim_splice_wrap_v122(u8 *__restrict__ ring_va, u32 buffer_bytes, u32 sub_off,
+                     u32 pkt_bytes, struct bench_iso_desc *__restrict__ desc)
+{
+    u32 first = buffer_bytes - sub_off;
+    u32 second = pkt_bytes - first;
+    u8 *d = ring_va + buffer_bytes;
+    const u8 *s = ring_va + sub_off;
+    size_t n = first;
+    while (n >= 8UL && (((uintptr_t)d | (uintptr_t)s) & 7UL) == 0UL) {
+        *(u64 *)d = *(const u64 *)s;
+        d += 8;
+        s += 8;
+        n -= 8;
+    }
+    while (n--)
+        *d++ = *s++;
+    if (second > 0U) {
+        d = ring_va + buffer_bytes + first;
+        s = ring_va;
+        n = second;
+        while (n >= 8UL && (((uintptr_t)d | (uintptr_t)s) & 7UL) == 0UL) {
+            *(u64 *)d = *(const u64 *)s;
+            d += 8;
+            s += 8;
+            n -= 8;
+        }
+        while (n--)
+            *d++ = *s++;
+    }
+    desc->offset = buffer_bytes;
+    desc->length = pkt_bytes;
+    return second;
+}
+
+static __attribute__((noinline)) u32
+sim_splice_wrap_v123(u8 *__restrict__ ring_va, u32 buffer_bytes, u32 sub_off,
+                     u32 pkt_bytes, struct bench_iso_desc *__restrict__ desc)
+{
+    u32 first = buffer_bytes - sub_off;
+    u32 second = pkt_bytes - first;
+    for (u32 pass = 0U; pass < 2U; pass++) {
+        size_t n = (pass == 0U) ? first : second;
+        if (n == 0UL)
+            continue;
+        u8 *d = ring_va + buffer_bytes + ((pass == 0U) ? 0U : first);
+        const u8 *s = (pass == 0U) ? (ring_va + sub_off) : ring_va;
+        uintptr_t align_or = (uintptr_t)d | (uintptr_t)s;
+        if ((align_or & 7UL) == 0UL) {
+            while (n >= 16UL) {
+                u64 v0 = ((const u64 *)s)[0], v1 = ((const u64 *)s)[1];
+                ((u64 *)d)[0] = v0;
+                ((u64 *)d)[1] = v1;
+                s += 16; d += 16; n -= 16;
+            }
+            if (n & 8UL) { *(u64 *)d = *(const u64 *)s; s += 8; d += 8; n -= 8; }
+        } else if ((align_or & 3UL) == 0UL) {
+            while (n >= 8UL) {
+                u32 v0 = ((const u32 *)s)[0], v1 = ((const u32 *)s)[1];
+                ((u32 *)d)[0] = v0;
+                ((u32 *)d)[1] = v1;
+                s += 8; d += 8; n -= 8;
+            }
+        } else if ((align_or & 1UL) == 0UL) {
+            while (n >= 4UL) {
+                u16 v0 = ((const u16 *)s)[0], v1 = ((const u16 *)s)[1];
+                ((u16 *)d)[0] = v0;
+                ((u16 *)d)[1] = v1;
+                s += 4; d += 4; n -= 4;
+            }
+        }
+        if ((align_or & 3UL) == 0UL && (n & 4UL)) { *(u32 *)d = *(const u32 *)s; s += 4; d += 4; n -= 4; }
+        if ((align_or & 1UL) == 0UL && (n & 2UL)) { *(u16 *)d = *(const u16 *)s; s += 2; d += 2; n -= 2; }
+        while (n--) *d++ = *s++;
+    }
+    desc->offset = buffer_bytes;
+    desc->length = pkt_bytes;
+    return second;
+}
+
+static __attribute__((noinline)) void
+sim_prepare_loop_v122(u8 *__restrict__ ring_va, u32 buffer_bytes, u32 stride,
+                      u32 maxframes, u32 loop_packs, u32 step,
+                      bool has_sync, bool fill_max, bool implicit_fb,
+                      const u32 *ctx_pkt_sizes,
+                      u32 *io_phase, u32 *io_sub_off,
+                      u32 *out_frames, u32 *out_bytes,
+                      struct bench_iso_desc *__restrict__ desc)
+{
+    u32 phase = *io_phase;
+    u32 sub_off = *io_sub_off;
+    u32 total_frames = 0U;
+    u32 total_bytes = 0U;
+    for (u32 i = 0; i < loop_packs; i++) {
+        u32 counts;
+        if (unlikely(implicit_fb) && likely(ctx_pkt_sizes[i] != 0U)) {
+            counts = ctx_pkt_sizes[i];
+            if (counts > maxframes) counts = maxframes;
+        } else if (unlikely(fill_max)) {
+            counts = maxframes;
+        } else if (likely(has_sync)) {
+            phase = (phase & 0xffffU) + step;
+            counts = phase >> 16;
+            if (unlikely(counts > maxframes)) counts = maxframes;
+        } else {
+            counts = maxframes;
+        }
+        u32 pkt_bytes = counts * stride;
+        u32 next_off = sub_off + pkt_bytes;
+        if (unlikely(next_off > buffer_bytes)) {
+            sub_off = sim_splice_wrap_v122(ring_va, buffer_bytes, sub_off, pkt_bytes, &desc[i]);
+        } else {
+            desc[i].offset = sub_off;
+            desc[i].length = pkt_bytes;
+            sub_off = (next_off == buffer_bytes) ? 0U : next_off;
+        }
+        total_frames += counts;
+        total_bytes += pkt_bytes;
+    }
+    *io_phase = phase;
+    *io_sub_off = sub_off;
+    *out_frames = total_frames;
+    *out_bytes = total_bytes;
+}
+
+static __attribute__((noinline)) void
+sim_prepare_loop_v123(u8 *__restrict__ ring_va, u32 buffer_bytes, u32 stride,
+                      u32 maxframes, u32 loop_packs, u32 step,
+                      bool has_sync, bool fill_max, bool implicit_fb,
+                      const u32 *ctx_pkt_sizes,
+                      u32 *io_phase, u32 *io_sub_off,
+                      u32 *out_frames, u32 *out_bytes,
+                      struct bench_iso_desc *__restrict__ desc)
+{
+    u32 phase = *io_phase;
+    u32 sub_off = *io_sub_off;
+    u32 total_frames = 0U;
+    u32 total_bytes = 0U;
+    const u32 max_step_counts = (u32)(((u64)step + 0xffffULL) >> 16);
+
+    if (likely(has_sync && !fill_max && !implicit_fb &&
+               loop_packs > 0U && max_step_counts <= maxframes &&
+               sub_off < buffer_bytes &&
+               ((u64)loop_packs * (u64)(max_step_counts * stride)) <
+                   (u64)(buffer_bytes - sub_off))) {
+        const u32 start_off = sub_off;
+        struct bench_iso_desc *__restrict__ d = desc;
+        u32 pairs = loop_packs >> 1;
+        while (pairs != 0U) {
+            u32 ph0 = (phase & 0xffffU) + step;
+            phase   = (ph0 & 0xffffU) + step;
+            u32 c0  = ph0 >> 16;
+            u32 c1  = phase >> 16;
+            u32 b0  = c0 * stride;
+            u32 b1  = c1 * stride;
+            u32 off1 = sub_off + b0;
+            d[0].offset = sub_off;
+            d[0].length = b0;
+            d[1].offset = off1;
+            d[1].length = b1;
+            sub_off = off1 + b1;
+            total_frames += c0 + c1;
+            d += 2;
+            pairs--;
+        }
+        if (unlikely((loop_packs & 1U) != 0U)) {
+            phase = (phase & 0xffffU) + step;
+            u32 c0 = phase >> 16;
+            u32 b0 = c0 * stride;
+            d[0].offset = sub_off;
+            d[0].length = b0;
+            sub_off += b0;
+            total_frames += c0;
+        }
+        total_bytes = sub_off - start_off;
+    } else {
+        for (u32 i = 0; i < loop_packs; i++) {
+            u32 counts;
+            if (unlikely(implicit_fb) && likely(ctx_pkt_sizes[i] != 0U)) {
+                counts = ctx_pkt_sizes[i];
+                if (counts > maxframes) counts = maxframes;
+            } else if (unlikely(fill_max)) {
+                counts = maxframes;
+            } else if (likely(has_sync)) {
+                phase = (phase & 0xffffU) + step;
+                counts = phase >> 16;
+                if (unlikely(counts > maxframes)) counts = maxframes;
+            } else {
+                counts = maxframes;
+            }
+            u32 pkt_bytes = counts * stride;
+            u32 next_off = sub_off + pkt_bytes;
+            if (unlikely(next_off > buffer_bytes)) {
+                sub_off = sim_splice_wrap_v123(ring_va, buffer_bytes, sub_off, pkt_bytes, &desc[i]);
+            } else {
+                desc[i].offset = sub_off;
+                desc[i].length = pkt_bytes;
+                sub_off = (next_off == buffer_bytes) ? 0U : next_off;
+            }
+            total_frames += counts;
+            total_bytes += pkt_bytes;
+        }
+    }
+
+    *io_phase = phase;
+    *io_sub_off = sub_off;
+    *out_frames = total_frames;
+    *out_bytes = total_bytes;
+}
+
+static int verify_unswitched_prepare_fastpath_and_bench(void)
+{
+    static const struct {
+        u32 stride;
+        u32 step;
+        u32 maxframes;
+        u32 buf_frames;
+        u32 packs;
+    } cases[] = {
+        { 4U,  0x00058338U, 9U,  16384U,  120U }, /* 44.101 kHz S16_LE 64KB wrap-heavy */
+        { 6U,  0x00060015U, 10U, 16384U,  120U }, /* 48.003 kHz S24_3LE (6B stride!) */
+        { 8U,  0x000c002bU, 16U, 32768U,  119U }, /* 96.005 kHz S32_LE odd packet count */
+        { 8U,  0x00180055U, 32U, 65536U,   96U }, /* 192.01 kHz S32_LE 12ms BEI */
+        { 16U, 0x003000aaU, 64U, 262144U,  80U }, /* 384.02 kHz 4ch S32_LE 10ms BEI */
+    };
+
+    const size_t max_alloc = (262144UL * 16UL) + 4096UL;
+    u8 *ring_ref = (u8 *)malloc(max_alloc);
+    u8 *ring_opt = (u8 *)malloc(max_alloc);
+    if (!ring_ref || !ring_opt) {
+        free(ring_ref);
+        free(ring_opt);
+        return 1;
+    }
+    for (size_t i = 0; i < max_alloc; i++) {
+        u8 v = (u8)((i * 131UL + 17UL) & 0xffUL);
+        ring_ref[i] = v;
+        ring_opt[i] = v;
+    }
+
+    struct bench_iso_desc desc_ref[128], desc_opt[128];
+    u32 dummy_pkt_sizes[128] = { 0 };
+    u64 total_pkts_checked = 0ULL;
+
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        u32 buf_bytes = cases[c].buf_frames * cases[c].stride;
+        u32 ph_ref = 0x0000beefU, ph_opt = 0x0000beefU;
+        u32 off_ref = 0U, off_opt = 0U;
+
+        for (u32 u = 0; u < 4000U; u++) {
+            u32 fr_ref = 0, by_ref = 0, fr_opt = 0, by_opt = 0;
+            memset(ring_ref + buf_bytes, 0, 2048);
+            memset(ring_opt + buf_bytes, 0, 2048);
+            sim_prepare_loop_v122(ring_ref, buf_bytes, cases[c].stride, cases[c].maxframes,
+                                  cases[c].packs, cases[c].step, true, false, false,
+                                  dummy_pkt_sizes, &ph_ref, &off_ref, &fr_ref, &by_ref, desc_ref);
+            sim_prepare_loop_v123(ring_opt, buf_bytes, cases[c].stride, cases[c].maxframes,
+                                  cases[c].packs, cases[c].step, true, false, false,
+                                  dummy_pkt_sizes, &ph_opt, &off_opt, &fr_opt, &by_opt, desc_opt);
+            if (ph_ref != ph_opt || off_ref != off_opt || fr_ref != fr_opt || by_ref != by_opt) {
+                fprintf(stderr, "FAIL [fastpath]: case=%zu urb=%u state mismatch\n", c, u);
+                free(ring_ref);
+                free(ring_opt);
+                return 1;
+            }
+            for (u32 i = 0; i < cases[c].packs; i++) {
+                if (desc_ref[i].offset != desc_opt[i].offset ||
+                    desc_ref[i].length != desc_opt[i].length) {
+                    fprintf(stderr, "FAIL [fastpath]: case=%zu urb=%u pkt=%u desc mismatch\n", c, u, i);
+                    free(ring_ref);
+                    free(ring_opt);
+                    return 1;
+                }
+            }
+            if (memcmp(ring_ref + buf_bytes, ring_opt + buf_bytes, 2048) != 0) {
+                fprintf(stderr, "FAIL [fastpath]: case=%zu urb=%u wrap splice data mismatch\n", c, u);
+                free(ring_ref);
+                free(ring_opt);
+                return 1;
+            }
+            total_pkts_checked += cases[c].packs;
+        }
+    }
+
+    /* Throughput microbenchmark: 250,000 x 120-packet URBs (30M packets, 1 MiB ring) */
+    enum { BENCH_URBS = 250000 };
+    const u32 b_bytes = 262144U * 4U;
+    u32 ph0 = 0x1234U, off0 = 0U, fr0 = 0U, by0 = 0U;
+    u64 sink0 = 0ULL, sink1 = 0ULL;
+    struct timespec t0, t1, t2;
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (u32 u = 0; u < BENCH_URBS; u++) {
+        sim_prepare_loop_v122(ring_ref, b_bytes, 4U, 9U, 120U, 0x00058338U,
+                              true, false, false, dummy_pkt_sizes,
+                              &ph0, &off0, &fr0, &by0, desc_ref);
+        sink0 += by0 + desc_ref[119].offset;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    u32 ph1 = 0x1234U, off1 = 0U, fr1 = 0U, by1 = 0U;
+    for (u32 u = 0; u < BENCH_URBS; u++) {
+        sim_prepare_loop_v123(ring_opt, b_bytes, 4U, 9U, 120U, 0x00058338U,
+                              true, false, false, dummy_pkt_sizes,
+                              &ph1, &off1, &fr1, &by1, desc_opt);
+        sink1 += by1 + desc_opt[119].offset;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t2);
+
+    free(ring_ref);
+    free(ring_opt);
+
+    if (sink0 != sink1 || ph0 != ph1 || off0 != off1) {
+        fprintf(stderr, "FAIL [bench]: checksum mismatch (%llu vs %llu)\n",
+                (unsigned long long)sink0, (unsigned long long)sink1);
+        return 1;
+    }
+
+    double ns_v122 = ((double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec)) / BENCH_URBS;
+    double ns_v123 = ((double)(t2.tv_sec - t1.tv_sec) * 1e9 + (double)(t2.tv_nsec - t1.tv_nsec)) / BENCH_URBS;
+    printf("PASS [unswitched-2x-fastpath & splice-memcpy]: %llu packets bit-exact; "
+           "120-pkt URB loop %.1f ns -> %.1f ns (%.2fx faster)\n",
+           (unsigned long long)total_pkts_checked + (u64)BENCH_URBS * 120ULL,
+           ns_v122, ns_v123, (ns_v123 > 0.0) ? (ns_v122 / ns_v123) : 1.0);
+    return 0;
+}
+
 int main(void)
 {
     int rc = 0;
@@ -823,5 +1157,6 @@ int main(void)
     rc |= verify_zerocopy_engine_sim();
     rc |= verify_sync_kref_and_seek_guard_sim();
     rc |= verify_telescoping_sync_and_lockstep_sim();
+    rc |= verify_unswitched_prepare_fastpath_and_bench();
     return rc ? 1 : 0;
 }

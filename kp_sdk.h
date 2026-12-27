@@ -31,8 +31,8 @@ typedef _Bool bool;
 #define likely(x)       __builtin_expect(!!(x), 1)
 #define unlikely(x)     __builtin_expect(!!(x), 0)
 
-#define ATTR_COLD       __attribute__((cold))
-#define ATTR_HOT        __attribute__((hot))
+#define ATTR_COLD       __attribute__((cold, section(".text.cold")))
+#define ATTR_HOT        __attribute__((hot, section(".text.hot")))
 #define ATTR_NOINLINE   __attribute__((noinline))
 #define ATTR_INLINE     __attribute__((always_inline)) inline
 #define ATTR_ALIGNED(n) __attribute__((aligned(n)))

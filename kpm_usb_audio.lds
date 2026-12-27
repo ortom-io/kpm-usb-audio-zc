@@ -1,7 +1,9 @@
 SECTIONS
 {
-    .text : ALIGN(16) {
-        *(.text .text.*)
+    .text : ALIGN(64) {
+        *(.text.hot .text.hot.*)
+        *(.text)
+        *(.text.cold .text.cold.* .text.unlikely .text.unlikely.* .text.*)
     }
     .rodata : ALIGN(8) {
         *(.rodata .rodata.* .srodata .srodata.*)
