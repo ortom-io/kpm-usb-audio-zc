@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * Self-verifying AArch64 live-kernel instruction decoder for usb_audio_zc.kpm.
+ * Self-verifying AArch64 live-kernel instruction decoder for usb_audio_zc (.kpm / .ko).
  *
  * Extracts and cross-validates every required kernel struct offset directly
  * from the running kernel's machine code without BTF, DWARF, or hardcoded

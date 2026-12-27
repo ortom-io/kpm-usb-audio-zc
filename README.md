@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
-  <img alt="usb_audio_zc.kpm" src="assets/banner-dark.svg" width="100%">
+  <img alt="usb_audio_zc (KPM &amp; LKM)" src="assets/banner-dark.svg" width="100%">
 </picture>
 
 <br>
@@ -31,20 +31,20 @@
 
 On stock Android GKI kernels, `snd-usb-audio` allocates `runtime->dma_area` via `vmalloc_user()`, disables `STATUS_NEW` / `CONTROL_NEW` mmap on ARM64, and splits transfers into small `1–6 ms` URBs. Even if a userspace player sleeps for several seconds per ALSA period, the kernel still copies every PCM frame in softirq (`copy_to_urb()`) and wakes the CPU hundreds to thousands of times per second.
 
-`usb_audio_zc.kpm` removes these kernel bottlenecks in EL1 without rebuilding the kernel:
+`usb_audio_zc` removes these kernel bottlenecks in EL1 without rebuilding the kernel — shipped from one shared core as both a **universal single-binary KPM (`.kpm`)** and **native Android GKI LKMs (`.ko`)**:
 
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/pipeline-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/pipeline-light.svg">
-  <img alt="Stock snd-usb-audio vs usb_audio_zc.kpm" src="assets/pipeline-dark.svg" width="100%">
+  <img alt="Stock snd-usb-audio vs usb_audio_zc" src="assets/pipeline-dark.svg" width="100%">
 </picture>
 </div>
 
 * **Zero-Copy Isochronous DMA:** Allocates the ALSA ring buffer as a contiguous SMMU/IOMMU-mapped coherent region (`SNDRV_DMA_TYPE_DEV`) plus one trailing splice page. xHCI reads Isochronous TRBs directly from the mmap ring with zero softirq PCM `memcpy`.
 * **Lock-Free ALSA Pointer Sync:** Enables coherent `STATUS_NEW` (read-only) and `CONTROL_NEW` (read-write) mmap on ARM64 so userspace updates `appl_ptr` and reads `hw_ptr` via `stlr` / `ldar` without `SNDRV_PCM_IOCTL_SYNC_PTR` syscalls or stream spinlocks.
 * **xHCI `TRB_BEI` Interrupt Coalescing:** Replaces small `1–6 ms` URB bursts with a rate-adaptive `2 × (10–15 ms)` hardware-coalesced ping-pong queue within a single native 4 KB xHCI ring segment, synchronized `1:1` with explicit UAC2 feedback intervals.
-* **Single Portable Binary:** Decodes required struct offsets directly from the running kernel's AArch64 instructions at load time—no BTF, DWARF, or per-device builds required.
+* **Dual-Target (`KPM` + `LKM`) & Live Offset Decoder:** Decodes all 48 kernel struct offsets directly from running AArch64 machine code at load time — no BTF, DWARF, or kernel-header struct drift. Available both as 1 portable `.kpm` binary and as zero-overhead GKI `.ko` modules (no `boot.img` patching required for temp-root / locked bootloaders).
 
 ---
 
@@ -72,7 +72,14 @@ To stay strictly inside standard single-segment (256-TRB) xHCI Transfer and Even
 When an explicit UAC2 feedback endpoint (`SYNC IN`) is present, packet counts snap to an exact multiple of `1 << syncinterval`, and all coalesced feedback packets are averaged around a branchless `median-of-3` anchor with remainder carry—filtering single-packet bus glitches while preserving zero cumulative clock drift.
 
 ### 4. Live AArch64 Instruction Scanner
-[`kpm_scanner.h`](kpm_scanner.h) disassembles 17 target functions in memory during `KPM_INIT`, unwraps Clang KCFI/CFI stubs (`.cfi_jt`) and ARMv8.5 `BTI` pads, handles `6.10+` `*_noprof` allocators and `6.14+` `ep->max_urb_packs` layout shifts, and cross-checks `PAGE_SHIFT` against `TCR_EL1.TG1`. If any offset cannot be proven, module initialization aborts safely (`-EINVAL`).
+[`kpm_scanner.h`](kpm_scanner.h) disassembles 17 target functions in memory during initialization (`KPM_INIT` / `module_init`), unwraps Clang KCFI/CFI stubs (`.cfi_jt`) and ARMv8.5 `BTI` pads, handles `6.10+` `*_noprof` allocators and `6.14+` `ep->max_urb_packs` layout shifts, and cross-checks `PAGE_SHIFT` against `TCR_EL1.TG1`. If any offset cannot be proven, module initialization aborts safely (`-EINVAL`).
+
+### 5. Dual-Target KPM & Native Inline-Hook LKM
+Both targets share the exact same [`usb_audio_zc_core.c`](usb_audio_zc_core.c) engine behind [`zc_platform.h`](zc_platform.h):
+
+* **Zero `kprobes` in the Audio Hot Path:** Unlike `kprobes`-based LKMs (which trigger an EL1 `BRK` exception on every URB interrupt), [`lkm_inline_hook.h`](lkm_inline_hook.h) patches prologues directly via stock `aarch64_insn_patch_text()` (`fixmap` + `stop_machine`) into a static 4 KB `.text` trampoline pool — using atomic 1/2-instruction `B <rel26>` patches when within `±128 MiB` and `BTI c/jc` + `RET X17` fallbacks for wider splits, producing a **bit-identical EL1 hot path** to KPM.
+* **Dual-TU CFI / kCFI Isolation:** [`lkm_entry.c`](lkm_entry.c) builds with full target kernel hardening (`CFI`/`kCFI`, `LTO`, `SCS`, `BTI`) so `module_init`, `module_exit`, and sysfs `param_ops` pass kernel CFI checks natively, while [`lkm_core.c`](lkm_core.c) strips CFI checks on indirect calls into relocated trampolines and opaque kernel helpers.
+* **Safe Unload & Collision Guard:** Active playback streams hold `try_module_get(THIS_MODULE)` (so `rmmod` cleanly returns `-EBUSY` while audio is playing) followed by `synchronize_rcu()` on teardown; loading LKM on top of an active KPM fails closed with `-EBUSY`.
 
 <details>
 <summary><b>Example Reference Measurement (Snapdragon 7s Gen 2 + MOONDROP Dawn Pro)</b></summary>
@@ -81,7 +88,7 @@ When an explicit UAC2 feedback endpoint (`SYNC IN`) is present, packet counts sn
 
 > Exact interrupt rates depend on the SoC USB controller, sample rate, ALSA buffer size, and the DAC's USB Audio Class feedback descriptor (`bRefresh`). Below is one measured reference configuration (`Linux 5.10.226`, `44.1 kHz` / `16-bit` UAC2 Asynchronous, `bRefresh = 1 ms`, `1 MiB` ring):
 
-| Metric | Stock Kernel | With `usb_audio_zc.kpm` |
+| Metric | Stock Kernel | With `usb_audio_zc` (KPM / LKM) |
 | :--- | :--- | :--- |
 | **Kernel `copy_to_urb()` PCM copy** | `100%` of stream | **`0 B`** steady-state (wrap splice once per `~5.9 s`) |
 | **Steady-state `IOCTL_SYNC_PTR`** | `1` per period | **`0`** (`stlr` / `ldar` shared pages) |
@@ -249,6 +256,19 @@ make lkm KDIR=/path/to/kernel/out
 # 3. Host verification suite (4-kernel scanner, AArch64 inline-hook relocator & Zero-Copy sim)
 make test
 ```
+
+## Repository Layout
+
+| File | Role |
+| :--- | :--- |
+| [`usb_audio_zc_core.c`](usb_audio_zc_core.c) | Shared EL1 Zero-Copy DMA, Lock-Free Mmap Sync & BEI engine (platform-agnostic) |
+| [`kpm_scanner.h`](kpm_scanner.h) | Self-verifying AArch64 live-kernel struct offset decoder & `AT S1E1R` translator |
+| [`kpm_usb_audio_uapi.h`](kpm_usb_audio_uapi.h) | Shared EL0/EL1 `SNDRV_PCM_IOCTL_KPM_ZC` UAPI contract |
+| [`zc_platform.h`](zc_platform.h) | 7-primitive compile-time platform interface (`KPM` vs `LKM`) |
+| [`kpm_usb_audio.c`](kpm_usb_audio.c) / [`kp_sdk.h`](kp_sdk.h) / [`kpm_usb_audio.lds`](kpm_usb_audio.lds) | Universal freestanding `.kpm` entry & linker script |
+| [`lkm_entry.c`](lkm_entry.c) / [`lkm_core.c`](lkm_core.c) / [`lkm_inline_hook.h`](lkm_inline_hook.h) / [`Kbuild`](Kbuild) | Dual-TU CFI-safe `.ko` adapter & native `aarch64_insn_patch_text` inline hook |
+| [`test_scanner.c`](test_scanner.c) | Host 4-kernel ELF scanner, 88-prologue inline-hook & Zero-Copy simulation suite |
+| [`.github/workflows/build.yml`](.github/workflows/build.yml) | Dual CI building universal `.kpm` + Android GKI `5.10`–`6.18` `.ko` matrix |
 
 ## License
 

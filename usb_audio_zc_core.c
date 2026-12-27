@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * usb_audio_zc.kpm — Hardware Zero-Copy USB Audio, Lock-Free Mmap Sync &
- *                    xHCI BEI Interrupt Coalescing KernelPatch Module (ARM64 EL1)
+ * usb_audio_zc (.kpm / .ko) — Shared Hardware Zero-Copy USB Audio, Lock-Free
+ *                             Mmap Sync & xHCI BEI Coalescing EL1 Engine (ARM64)
  *
  * Compatible as a single compiled .kpm binary (no rebuild) across:
  *   - KPatch-Next, KernelPatch 0.11..0.14 / APatch, SukiSU-Ultra / ReSukiSU

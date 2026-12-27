@@ -120,7 +120,7 @@ static int __init usb_audio_zc_lkm_init(void)
         pr_err("usb_audio_zc: LKM init failed (%ld)\n", rc);
         return (int)rc;
     }
-    pr_info("usb_audio_zc: LKM v1.2.4 active (Zero-Copy USB Audio + MMAP Sync + BEI)\n");
+    pr_info("usb_audio_zc: LKM v1.3.0 active (Zero-Copy USB Audio + MMAP Sync + BEI)\n");
     return 0;
 }
 
@@ -134,6 +134,6 @@ module_init(usb_audio_zc_lkm_init);
 module_exit(usb_audio_zc_lkm_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_VERSION("1.2.4");
+MODULE_VERSION("1.3.0");
 MODULE_AUTHOR("NLPlayer");
 MODULE_DESCRIPTION("Hardware Zero-Copy USB Audio, Lock-Free Mmap Sync & Telescoping BEI");

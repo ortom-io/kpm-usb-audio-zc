@@ -3,6 +3,7 @@ name: Build KPM & GKI LKMs
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 

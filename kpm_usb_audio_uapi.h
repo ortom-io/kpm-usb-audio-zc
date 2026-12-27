@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * Shared UAPI contract between usb_audio_zc.kpm (EL1) and tinyplay (EL0).
+ * Shared UAPI contract between usb_audio_zc (.kpm / .ko, EL1) and userspace players (EL0).
  * Pure fixed-width layout: identical across LP64 userspace and ARM64 EL1.
  */
 #ifndef KPM_USB_AUDIO_UAPI_H
