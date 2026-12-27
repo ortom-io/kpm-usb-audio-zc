@@ -154,7 +154,8 @@ struct kpm_scan_inputs {
     const u32 *snd_pcm_mmap_data;
     const u32 *snd_pcm_lib_default_mmap;
     const u32 *snd_pcm_lib_malloc_pages;
-    const u32 *snd_pcm_sync_ptr;
+    const u32 *snd_pcm_status64;  /* Primary global symbol for runtime->{status,control} */
+    const u32 *snd_pcm_sync_ptr;  /* Optional: NULL on PGO/BOLT kernels where inlined */
     const u32 *snd_pcm_common_ioctl;
     const u32 *usb_free_coherent;
     const u32 *usb_hcd_get_frame_number; /* Optional: decodes usb_hcd->driver for xHCI check */
@@ -302,6 +303,22 @@ static inline bool a64_is_ldp64_off(u32 insn, u32 *rt1, u32 *rt2, u32 *rn, s32 *
     return false;
 }
 
+/* 64-bit signed-offset STP Xt1, Xt2, [Xn, #simm7*8] (0xa9000000) */
+static inline bool a64_is_stp64_off(u32 insn, u32 *rt1, u32 *rt2, u32 *rn, s32 *off)
+{
+    if ((insn & 0xffc00000U) == 0xa9000000U) {
+        s32 imm7 = (s32)((insn >> 15) & 0x7fU);
+        if (imm7 & 0x40)
+            imm7 -= 0x80;
+        *rt1 = insn & 31U;
+        *rt2 = (insn >> 10) & 31U;
+        *rn = (insn >> 5) & 31U;
+        *off = imm7 * 8;
+        return true;
+    }
+    return false;
+}
+
 /* 32-bit signed-offset LDP Wt1, Wt2, [Xn, #simm7*4] (0x29400000) */
 static inline bool a64_is_ldp32_off(u32 insn, u32 *rt1, u32 *rt2, u32 *rn, s32 *off)
 {
@@ -371,10 +388,127 @@ static void kpm_offsets_reset(struct kpm_offsets *o)
     o->urb_iso_frame_desc = 0xd8;
 }
 
+/* Helper: decode runtime->{status,control} from global snd_pcm_status64(x0=sub, x1=status) */
+static bool kpm_scan_rt_sc_from_status64(const u32 *fn, u32 sub_rt_off,
+                                         u32 *out_status, u32 *out_control)
+{
+    u32 rt_mask = 0U;
+    u32 out_mask = (1U << 1); /* x1 = struct snd_pcm_status64 *status */
+    u32 found_stat = KPM_OFF_INVALID;
+    u32 found_ctrl = KPM_OFF_INVALID;
+    u32 rt, rn, rd, rm, off;
+
+    for (int i = 0; i < 360; i++) {
+        u32 insn = fn[i];
+        s32 loff;
+        u32 r1, r2;
+
+        if (a64_is_mov_reg(insn, &rd, &rm)) {
+            if (rt_mask & (1U << rm))
+                rt_mask |= (1U << rd);
+            if (out_mask & (1U << rm))
+                out_mask |= (1U << rd);
+            continue;
+        }
+        if (a64_is_ldr64_uimm(insn, &rt, &rn, &off)) {
+            if (off == sub_rt_off) {
+                rt_mask |= (1U << rt);
+                continue;
+            }
+            if ((rt_mask & (1U << rn)) && off >= 0xc0U && off <= 0x1c0U && (off & 7U) == 0U) {
+                /* Check 2-step chain: ldr xV, [xP, #0|#8] -> str/stp xV, [xOut, #0x28|#0x30] */
+                for (int k = i + 1; k < i + 8 && k < 360; k++) {
+                    u32 v_rt, v_rn, v_off;
+                    if (!a64_is_ldr64_uimm(fn[k], &v_rt, &v_rn, &v_off) || v_rn != rt)
+                        continue;
+                    if (v_off != 0U && v_off != 8U)
+                        continue;
+                    for (int m = k + 1; m < k + 6 && m < 360; m++) {
+                        u32 s_rt, s_rn, s_off, st1, st2, srn;
+                        s32 sloff;
+                        if (a64_is_str64_uimm(fn[m], &s_rt, &s_rn, &s_off) &&
+                            s_rt == v_rt && (out_mask & (1U << s_rn))) {
+                            if (v_off == 0U && s_off == 0x28U)
+                                found_ctrl = off;
+                            else if (v_off == 8U && s_off == 0x30U)
+                                found_stat = off;
+                        } else if (a64_is_stp64_off(fn[m], &st1, &st2, &srn, &sloff) &&
+                                   sloff == 0x28 && (out_mask & (1U << srn))) {
+                            if (v_off == 0U && st1 == v_rt)
+                                found_ctrl = off;
+                            else if (v_off == 8U && st2 == v_rt)
+                                found_stat = off;
+                        }
+                    }
+                    break;
+                }
+            }
+        } else if (a64_is_ldp64_off(insn, &r1, &r2, &rn, &loff) &&
+                   (rt_mask & (1U << rn)) && loff >= 0xc0 && loff <= 0x1c0) {
+            /* Fused ldp xStat, xCtrl, [xRt, #off] */
+            bool ok_s = false, ok_c = false;
+            for (int k = i + 1; k < i + 12 && k < 360; k++) {
+                u32 v_rt, v_rn, v_off;
+                if (a64_is_ldr64_uimm(fn[k], &v_rt, &v_rn, &v_off)) {
+                    if (v_rn == r1 && v_off == 8U) ok_s = true;
+                    if (v_rn == r2 && v_off == 0U) ok_c = true;
+                }
+            }
+            if (ok_s && ok_c) {
+                found_stat = (u32)loff;
+                found_ctrl = (u32)loff + 8U;
+            }
+        }
+
+        if (found_stat != KPM_OFF_INVALID && found_ctrl != KPM_OFF_INVALID &&
+            found_ctrl == found_stat + 8U) {
+            *out_status = found_stat;
+            *out_control = found_ctrl;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Helper: decode runtime->{status,control} from snd_pcm_sync_ptr (or inlined in common_ioctl) */
+static bool kpm_scan_rt_sc_from_sync_ptr(const u32 *fn, int max_insns, u32 sub_rt_off,
+                                         u32 *out_status, u32 *out_control)
+{
+    u32 rt_reg_mask = 0U;
+    u32 rt, rn, rd, rm, off;
+
+    for (int i = 0; i < max_insns; i++) {
+        u32 insn = fn[i];
+        s32 loff;
+        u32 r1, r2;
+        if (a64_is_ldr64_uimm(insn, &rt, &rn, &off) && off == sub_rt_off) {
+            rt_reg_mask |= (1U << rt);
+            continue;
+        }
+        if (a64_is_mov_reg(insn, &rd, &rm) && (rt_reg_mask & (1U << rm))) {
+            rt_reg_mask |= (1U << rd);
+            continue;
+        }
+        if (a64_is_ldp64_off(insn, &r1, &r2, &rn, &loff) &&
+            (rt_reg_mask & (1U << rn)) && loff >= 0xc0 && loff <= 0x1c0) {
+            for (int k = i + 1; k < i + 200 && k < max_insns + 64; k++) {
+                u32 st_rt, st_rn, st_off;
+                if (a64_is_ldr64_uimm(fn[k], &st_rt, &st_rn, &st_off) &&
+                    st_rn == r1 && st_off == 0x10U) {
+                    *out_status = (u32)loff;
+                    *out_control = (u32)loff + 8U;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 /*
  * Step 1: Scan snd_pcm_mmap(file, vma), snd_pcm_mmap_data(substream, file, vma),
  *         snd_pcm_lib_default_mmap(substream, vma), snd_pcm_lib_malloc_pages(substream, size),
- *         snd_pcm_sync_ptr(substream, arg), and snd_pcm_common_ioctl(file, substream, cmd, arg).
+ *         snd_pcm_status64(substream, status) / snd_pcm_sync_ptr, and snd_pcm_common_ioctl.
  */
 static bool kpm_scan_pcm_core(const struct kpm_scan_inputs *in, struct kpm_offsets *o, int *err_step)
 {
@@ -646,35 +780,30 @@ static bool kpm_scan_pcm_core(const struct kpm_scan_inputs *in, struct kpm_offse
     o->rt_dma_addr = mdata_dma_bytes - 8U;
     o->rt_dma_area = mdata_dma_bytes - 16U;
 
-    /* 1f. snd_pcm_sync_ptr(x0=substream, x1=arg): decode runtime->status & runtime->control */
-    u32 rt_reg_mask = 0;
-    for (int i = 0; i < 460; i++) {
-        u32 insn = in->snd_pcm_sync_ptr[i];
-        s32 loff;
-        u32 r1, r2;
-        if (a64_is_ldr64_uimm(insn, &rt, &rn, &off) && off == o->substream_runtime) {
-            rt_reg_mask |= (1U << rt);
-            continue;
-        }
-        if (a64_is_mov_reg(insn, &rd, &rm) && (rt_reg_mask & (1U << rm))) {
-            rt_reg_mask |= (1U << rd);
-            continue;
-        }
-        if (a64_is_ldp64_off(insn, &r1, &r2, &rn, &loff) &&
-            (rt_reg_mask & (1U << rn)) && loff >= 0xc0 && loff <= 0x1c0) {
-            /* Verify r1 (status) is read at +0x10 (status->tstamp.tv_sec) below */
-            for (int k = i + 1; k < i + 200 && k < 520; k++) {
-                u32 st_rt, st_rn, st_off;
-                if (a64_is_ldr64_uimm(in->snd_pcm_sync_ptr[k], &st_rt, &st_rn, &st_off) &&
-                    st_rn == r1 && st_off == 0x10U) {
-                    o->rt_status = (u32)loff;
-                    o->rt_control = (u32)loff + 8U;
-                    break;
-                }
-            }
-            if (o->rt_status != KPM_OFF_INVALID)
-                break;
-        }
+    /* 1f. Decode runtime->status & runtime->control:
+     *     Primary: global snd_pcm_status64 (never inlined across 5.10..6.18+, PGO/BOLT safe).
+     *     Cross-check / fallback: snd_pcm_sync_ptr (if not inlined) or snd_pcm_common_ioctl. */
+    u32 sc_st = KPM_OFF_INVALID, sc_ct = KPM_OFF_INVALID;
+    u32 sp_st = KPM_OFF_INVALID, sp_ct = KPM_OFF_INVALID;
+    bool got_status64 = in->snd_pcm_status64 &&
+        kpm_scan_rt_sc_from_status64(in->snd_pcm_status64, o->substream_runtime, &sc_st, &sc_ct);
+    bool got_sync_ptr = in->snd_pcm_sync_ptr &&
+        kpm_scan_rt_sc_from_sync_ptr(in->snd_pcm_sync_ptr, 460, o->substream_runtime, &sp_st, &sp_ct);
+
+    if (got_status64 && got_sync_ptr && (sc_st != sp_st || sc_ct != sp_ct)) {
+        *err_step = 107;
+        return false;
+    }
+    if (got_status64) {
+        o->rt_status = sc_st;
+        o->rt_control = sc_ct;
+    } else if (got_sync_ptr) {
+        o->rt_status = sp_st;
+        o->rt_control = sp_ct;
+    } else if (kpm_scan_rt_sc_from_sync_ptr(in->snd_pcm_common_ioctl, 1600,
+                                            o->substream_runtime, &sp_st, &sp_ct)) {
+        o->rt_status = sp_st;
+        o->rt_control = sp_ct;
     }
     if (o->rt_status == KPM_OFF_INVALID || o->rt_control == KPM_OFF_INVALID) {
         *err_step = 107;
@@ -1190,7 +1319,7 @@ static inline bool kpm_scan_all_offsets(const struct kpm_scan_inputs *in,
         return false;
     if (!in->snd_pcm_mmap || !in->snd_pcm_mmap_data ||
         !in->snd_pcm_lib_default_mmap || !in->snd_pcm_lib_malloc_pages ||
-        !in->snd_pcm_sync_ptr || !in->snd_pcm_common_ioctl ||
+        !in->snd_pcm_common_ioctl ||
         !in->usb_free_coherent || !in->usb_alloc_urb ||
         !in->snd_usb_preallocate_buffer || !in->snd_usb_pcm_pointer ||
         !in->snd_usb_pcm_prepare || !in->prepare_playback_urb ||

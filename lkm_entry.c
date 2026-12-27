@@ -26,7 +26,7 @@
 #endif
 
 /* Direct-call interface into freestanding lkm_core.c (zero CFI check on direct BL) */
-extern long zc_lkm_core_init(unsigned long kallsyms_override);
+extern long zc_lkm_core_init(unsigned long kallsyms_override, int *err_step_out);
 extern int  zc_lkm_core_set_target_ms(const char *val);
 extern int  zc_lkm_core_format_status(char *buf, unsigned long cap);
 extern long zc_lkm_core_exit(void);
@@ -115,12 +115,13 @@ MODULE_PARM_DESC(target_ms, "BEI target URB window in ms (6..15 or auto)");
 
 static int __init usb_audio_zc_lkm_init(void)
 {
-    long rc = zc_lkm_core_init(kallsyms_addr);
+    int step = 0;
+    long rc = zc_lkm_core_init(kallsyms_addr, &step);
     if (rc != 0L) {
-        pr_err("usb_audio_zc: LKM init failed (%ld)\n", rc);
+        pr_err("usb_audio_zc: LKM init failed (rc=%ld step=%d)\n", rc, step);
         return (int)rc;
     }
-    pr_info("usb_audio_zc: LKM v1.3.0 active (Zero-Copy USB Audio + MMAP Sync + BEI)\n");
+    pr_info("usb_audio_zc: LKM v1.3.1 active (Zero-Copy USB Audio + MMAP Sync + BEI)\n");
     return 0;
 }
 
@@ -134,6 +135,6 @@ module_init(usb_audio_zc_lkm_init);
 module_exit(usb_audio_zc_lkm_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_VERSION("1.3.0");
+MODULE_VERSION("1.3.1");
 MODULE_AUTHOR("NLPlayer");
 MODULE_DESCRIPTION("Hardware Zero-Copy USB Audio, Lock-Free Mmap Sync & Telescoping BEI");

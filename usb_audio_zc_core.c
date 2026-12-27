@@ -2026,17 +2026,25 @@ static ATTR_COLD void sbuf_putx(struct kpm_sbuf *sb, u64 v)
         sbuf_putc(sb, hex[(v >> shift) & 0xfULL]);
 }
 
-static ATTR_COLD long usb_audio_zc_core_init(void)
+static ATTR_COLD long usb_audio_zc_core_init(int *err_step_out)
 {
     kpm_memzero(&g_rt, sizeof(g_rt));
+    if (err_step_out)
+        *err_step_out = 0;
 
     g_rt.kallsyms_lookup = zc_plat_resolve_kallsyms();
-    if (!g_rt.kallsyms_lookup)
+    if (!g_rt.kallsyms_lookup) {
+        if (err_step_out)
+            *err_step_out = 10;
         return -ENOENT;
+    }
 
     int hook_init_rc = zc_plat_hook_init(g_rt.kallsyms_lookup);
-    if (hook_init_rc != 0)
+    if (hook_init_rc != 0) {
+        if (err_step_out)
+            *err_step_out = 11;
         return hook_init_rc;
+    }
 
     /* 1. Resolve kernel helpers (handle 6.10+ _noprof allocator rename seamlessly) */
     g_rt.fn_alloc_pages_exact = (fn_alloc_pages_exact_t)kpm_lookup_sym("alloc_pages_exact");
@@ -2058,8 +2066,11 @@ static ATTR_COLD long usb_audio_zc_core_init(void)
 
     if (!g_rt.fn_alloc_pages_exact || !g_rt.fn_free_pages_exact || !g_rt.fn_remap_pfn_range ||
         !g_rt.fn_memdup_user || !g_rt.fn_kfree || !g_rt.fn_usb_alloc_urb || !target_usb_free_urb ||
-        !g_rt.fn_snd_pcm_period_elapsed || !g_rt.fn_raw_spin_lock_irqsave || !g_rt.fn_raw_spin_unlock_irqrestore)
+        !g_rt.fn_snd_pcm_period_elapsed || !g_rt.fn_raw_spin_lock_irqsave || !g_rt.fn_raw_spin_unlock_irqrestore) {
+        if (err_step_out)
+            *err_step_out = 12;
         return -ENOENT;
+    }
 
     /* 2. Resolve hooked targets & scanner inspection targets */
     target_snd_pcm_common_ioctl     = kpm_lookup_sym("snd_pcm_common_ioctl");
@@ -2081,6 +2092,7 @@ static ATTR_COLD long usb_audio_zc_core_init(void)
         .snd_pcm_mmap_data          = (const u32 *)kpm_lookup_sym("snd_pcm_mmap_data"),
         .snd_pcm_lib_default_mmap   = (const u32 *)kpm_lookup_sym("snd_pcm_lib_default_mmap"),
         .snd_pcm_lib_malloc_pages   = (const u32 *)target_snd_pcm_lib_malloc_pages,
+        .snd_pcm_status64           = (const u32 *)kpm_lookup_sym("snd_pcm_status64"),
         .snd_pcm_sync_ptr           = (const u32 *)kpm_lookup_sym("snd_pcm_sync_ptr"),
         .snd_pcm_common_ioctl       = (const u32 *)target_snd_pcm_common_ioctl,
         .usb_free_coherent          = (const u32 *)target_usb_free_coherent,
@@ -2096,20 +2108,29 @@ static ATTR_COLD long usb_audio_zc_core_init(void)
         .snd_complete_urb           = (const u32 *)target_snd_complete_urb,
     };
 
-    if (!target_snd_usb_pcm_close || !target_snd_usb_endpoint_start)
+    if (!target_snd_usb_pcm_close || !target_snd_usb_endpoint_start) {
+        if (err_step_out)
+            *err_step_out = 13;
         return -ENOENT;
+    }
 
     int err_step = 0;
-    if (!kpm_scan_all_offsets(&scan_in, &g_rt.off, &err_step))
+    if (!kpm_scan_all_offsets(&scan_in, &g_rt.off, &err_step)) {
+        if (err_step_out)
+            *err_step_out = err_step;
         return -EINVAL;
+    }
 
     /* Cross-check decoded PAGE_SHIFT against hardware TCR_EL1.TG1 */
     u64 tcr_el1;
     asm volatile("mrs %0, tcr_el1" : "=r"(tcr_el1));
     u32 tg1 = (u32)((tcr_el1 >> 30) & 3U);
     u32 hw_shift = (tg1 == 2U) ? 12U : ((tg1 == 1U) ? 14U : ((tg1 == 3U) ? 16U : 0U));
-    if (hw_shift != g_rt.off.page_shift)
+    if (hw_shift != g_rt.off.page_shift) {
+        if (err_step_out)
+            *err_step_out = 300;
         return -EINVAL;
+    }
 
     g_rt.body_snd_usb_pcm_prepare = kpm_unwrap_cfi_branch((uintptr_t)target_snd_usb_pcm_prepare);
     g_rt.body_snd_usb_pcm_close   = kpm_unwrap_cfi_branch((uintptr_t)target_snd_usb_pcm_close);
@@ -2117,8 +2138,11 @@ static ATTR_COLD long usb_audio_zc_core_init(void)
     /* 3. Preallocate persistent Zero-UAF STATUS_NEW / CONTROL_NEW pages for all slots */
     g_rt.shared_pages_bytes = (size_t)KPM_MAX_SLOTS * 2UL * (size_t)g_rt.off.page_size;
     g_rt.shared_pages_base = g_rt.fn_alloc_pages_exact(g_rt.shared_pages_bytes, GFP_KERNEL_VAL | __GFP_ZERO_VAL);
-    if (!g_rt.shared_pages_base)
+    if (!g_rt.shared_pages_base) {
+        if (err_step_out)
+            *err_step_out = 301;
         return -ENOMEM;
+    }
 
     for (u32 i = 0; i < KPM_MAX_SLOTS; i++) {
         u8 *st_va = (u8 *)g_rt.shared_pages_base + ((size_t)(i * 2U) * g_rt.off.page_size);
@@ -2128,6 +2152,8 @@ static ATTR_COLD long usb_audio_zc_core_init(void)
             !kpm_translate_el1_va(ct_va, g_rt.off.page_shift, &ct_pfn, NULL)) {
             g_rt.fn_free_pages_exact(g_rt.shared_pages_base, g_rt.shared_pages_bytes);
             g_rt.shared_pages_base = NULL;
+            if (err_step_out)
+                *err_step_out = 302;
             return -EFAULT;
         }
         g_rt.slots[i].kpm_status  = st_va;
@@ -2143,6 +2169,8 @@ static ATTR_COLD long usb_audio_zc_core_init(void)
             kpm_uninstall_all_hooks();
             g_rt.fn_free_pages_exact(g_rt.shared_pages_base, g_rt.shared_pages_bytes);
             g_rt.shared_pages_base = NULL;
+            if (err_step_out)
+                *err_step_out = 400 + (int)i;
             return herr;
         }
         g_hooks[i].installed = true;

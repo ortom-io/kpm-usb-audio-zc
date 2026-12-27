@@ -324,6 +324,7 @@ static int verify_four_kernels(void)
             .snd_pcm_mmap_data          = lookup_fn_insns(&img, "snd_pcm_mmap_data"),
             .snd_pcm_lib_default_mmap   = lookup_fn_insns(&img, "snd_pcm_lib_default_mmap"),
             .snd_pcm_lib_malloc_pages   = lookup_fn_insns(&img, "snd_pcm_lib_malloc_pages"),
+            .snd_pcm_status64           = lookup_fn_insns(&img, "snd_pcm_status64"),
             .snd_pcm_sync_ptr           = lookup_fn_insns(&img, "snd_pcm_sync_ptr"),
             .snd_pcm_common_ioctl       = lookup_fn_insns(&img, "snd_pcm_common_ioctl"),
             .usb_free_coherent          = lookup_fn_insns(&img, "usb_free_coherent"),
@@ -348,6 +349,18 @@ static int verify_four_kernels(void)
             failures++;
             close_vmlinux(&img);
             continue;
+        }
+
+        /* Also verify PGO/BOLT mode where static snd_pcm_sync_ptr is inlined (NULL) */
+        struct kpm_scan_inputs in_no_sync = in;
+        in_no_sync.snd_pcm_sync_ptr = NULL;
+        struct kpm_offsets o_no_sync;
+        int err_no_sync = -1;
+        if (!kpm_scan_all_offsets(&in_no_sync, &o_no_sync, &err_no_sync) ||
+            memcmp(&o, &o_no_sync, sizeof(o)) != 0) {
+            fprintf(stderr, "FAIL [%s]: PGO/inlined snd_pcm_sync_ptr=NULL scan failed (step=%d)\n",
+                    ek->label, err_no_sync);
+            failures++;
         }
 
         CHECK_EQ(ek->label, "page_shift",          o.page_shift,          12U);

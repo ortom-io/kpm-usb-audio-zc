@@ -100,15 +100,15 @@ void zc_plat_sync_after_unhook(void)
 #include "usb_audio_zc_core.c"
 
 /* Exported direct-call entry points invoked by lkm_entry.c */
-long zc_lkm_core_init(unsigned long kallsyms_override);
+long zc_lkm_core_init(unsigned long kallsyms_override, int *err_step_out);
 int  zc_lkm_core_set_target_ms(const char *val);
 int  zc_lkm_core_format_status(char *buf, unsigned long cap);
 long zc_lkm_core_exit(void);
 
-ATTR_COLD ATTR_NOINLINE long zc_lkm_core_init(unsigned long kallsyms_override)
+ATTR_COLD ATTR_NOINLINE long zc_lkm_core_init(unsigned long kallsyms_override, int *err_step_out)
 {
     g_lkm_kallsyms_override = kallsyms_override;
-    return usb_audio_zc_core_init();
+    return usb_audio_zc_core_init(err_step_out);
 }
 
 ATTR_COLD ATTR_NOINLINE int zc_lkm_core_set_target_ms(const char *val)

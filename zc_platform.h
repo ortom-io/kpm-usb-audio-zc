@@ -9,7 +9,7 @@
 
 #include "kp_sdk.h"
 
-#define ZC_MODULE_VERSION "1.3.0"
+#define ZC_MODULE_VERSION "1.3.1"
 
 #ifdef ZC_BUILD_LKM
 

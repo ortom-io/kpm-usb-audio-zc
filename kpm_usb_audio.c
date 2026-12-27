@@ -19,7 +19,7 @@ static ATTR_COLD long usb_audio_zc_init(const char *args, const char *event, voi
     (void)args;
     (void)event;
     (void)reserved;
-    return usb_audio_zc_core_init();
+    return usb_audio_zc_core_init(NULL);
 }
 
 static ATTR_COLD long usb_audio_zc_ctl0(const char *ctl_args, char *out_msg, int outlen)
