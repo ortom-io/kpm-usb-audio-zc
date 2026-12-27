@@ -1430,10 +1430,158 @@ static int verify_lkm_inline_hook_engine(void)
     return failures ? 1 : 0;
 }
 
+static int verify_status64_scanner_edge_cases(void)
+{
+    int failures = 0;
+    u32 st = KPM_OFF_INVALID, ct = KPM_OFF_INVALID;
+
+    /* 1. Ftrace nop;nop;paciasp + fused ldp x9,x10,[x21,#0x100] + stp [x20,#0x28] across bl */
+    {
+        u32 fn[16] = {
+            0xd503201fU, /* nop (ftrace call-ops pad 0) */
+            0xd503201fU, /* nop (ftrace call-ops pad 1) */
+            0xd503233fU, /* paciasp */
+            0xaa0003f3U, /* mov x19, x0 */
+            0xaa0103f4U, /* mov x20, x1 */
+            0xf9406015U, /* ldr x21, [x0, #0xc0] */
+            0x94000000U, /* bl  #0 (clobbers x0..x18; preserves x19..x21) */
+            0xa9502aa9U, /* ldp x9, x10, [x21, #0x100] */
+            0xf940014bU, /* ldr x11, [x10, #0] */
+            0xf940052cU, /* ldr x12, [x9, #8] */
+            0xa902b28bU, /* stp x11, x12, [x20, #0x28] */
+            0xd65f0bffU, /* retaa */
+            0x00000000U
+        };
+        if (!kpm_scan_rt_sc_from_status64(fn, 0xc0U, &st, &ct) || st != 0x100U || ct != 0x108U) {
+            fprintf(stderr, "FAIL [status64 synth 1]: fused ldp+stp failed (st=%x ct=%x)\n", st, ct);
+            failures++;
+        }
+    }
+
+    /* 2. Fused ldp WITHOUT stores to [xOut, #0x28/#0x30] (e.g. snd_pcm_avail) must be REJECTED */
+    {
+        u32 fn[16] = {
+            0xd503233fU, /* paciasp */
+            0xaa0003f3U, /* mov x19, x0 */
+            0xaa0103f4U, /* mov x20, x1 */
+            0xf9406015U, /* ldr x21, [x0, #0xc0] */
+            0xa9502aa9U, /* ldp x9, x10, [x21, #0x100] */
+            0xf940014bU, /* ldr x11, [x10, #0] */
+            0xf940052cU, /* ldr x12, [x9, #8] */
+            0xcb0b0189U, /* sub x9, x12, x11 (no store to status64) */
+            0xd65f03c0U, /* ret */
+            0x00000000U
+        };
+        if (kpm_scan_rt_sc_from_status64(fn, 0xc0U, &st, &ct)) {
+            fprintf(stderr, "FAIL [status64 synth 2]: unverified ldp was falsely accepted\n");
+            failures++;
+        }
+    }
+
+    /* 3. Clobbered caller-saved x1 after bl must NOT match as TS_OUT */
+    {
+        u32 fn[16] = {
+            0xd503233fU, /* paciasp */
+            0xf9406015U, /* ldr x21, [x0, #0xc0] */
+            0x94000000U, /* bl  #0 (clobbers x1!) */
+            0xf94086a8U, /* ldr x8, [x21, #0x108] */
+            0xf9400108U, /* ldr x8, [x8] */
+            0xf9001428U, /* str x8, [x1, #0x28] -- stale x1! */
+            0xf94082a8U, /* ldr x8, [x21, #0x100] */
+            0xf9400508U, /* ldr x8, [x8, #8] */
+            0xf9001828U, /* str x8, [x1, #0x30] -- stale x1! */
+            0xd65f03c0U, /* ret */
+            0x00000000U
+        };
+        if (kpm_scan_rt_sc_from_status64(fn, 0xc0U, &st, &ct)) {
+            fprintf(stderr, "FAIL [status64 synth 3]: stale x1 after bl was falsely accepted\n");
+            failures++;
+        }
+    }
+
+    /* 4. Next-function boundary (paciasp at i>1) must stop scan before adjacent function */
+    {
+        u32 fn[20] = {
+            0xd503233fU, /* paciasp (fn 1) */
+            0xaa0003f3U, /* mov x19, x0 */
+            0xaa0103f4U, /* mov x20, x1 */
+            0xf9406015U, /* ldr x21, [x0, #0xc0] */
+            0xd65f03c0U, /* ret (end of fn 1) */
+            0xd503233fU, /* paciasp (fn 2 start -- MUST STOP HERE!) */
+            0xf94086a8U, /* ldr x8, [x21, #0x108] */
+            0xf9400108U, /* ldr x8, [x8] */
+            0xf9001688U, /* str x8, [x20, #0x28] */
+            0xf94082a8U, /* ldr x8, [x21, #0x100] */
+            0xf9400508U, /* ldr x8, [x8, #8] */
+            0xf9001a88U, /* str x8, [x20, #0x30] */
+            0xd65f03c0U, /* ret */
+            0x00000000U
+        };
+        if (kpm_scan_rt_sc_from_status64(fn, 0xc0U, &st, &ct)) {
+            fprintf(stderr, "FAIL [status64 synth 4]: leaked across next-function paciasp boundary\n");
+            failures++;
+        }
+    }
+
+    /* 5. Non-matching [xP, #0] read before [xP, #8] -> [xOut, #0x30] must NOT prematurely break */
+    {
+        u32 fn[20] = {
+            0xd503233fU, /* paciasp */
+            0xaa0103f4U, /* mov x20, x1 */
+            0xf9406015U, /* ldr x21, [x0, #0xc0] */
+            0xf94086a8U, /* ldr x8, [x21, #0x108] */
+            0xf9400108U, /* ldr x8, [x8] */
+            0xf9001688U, /* str x8, [x20, #0x28] */
+            0xf94082a9U, /* ldr x9, [x21, #0x100] */
+            0xf940012aU, /* ldr x10, [x9, #0] (widened state read, NOT stored to +0x28) */
+            0xf940052bU, /* ldr x11, [x9, #8] (hw_ptr) */
+            0xf9001a8bU, /* str x11, [x20, #0x30] */
+            0xd65f03c0U, /* ret */
+            0x00000000U
+        };
+        if (!kpm_scan_rt_sc_from_status64(fn, 0xc0U, &st, &ct) || st != 0x100U || ct != 0x108U) {
+            fprintf(stderr, "FAIL [status64 synth 5]: non-matching +0 load broke hw_ptr scan\n");
+            failures++;
+        }
+    }
+
+    /* 6. Active ftrace/eBPF entry (mov x9, x30; bl ftrace_caller; paciasp) + mov copy of v_rt */
+    {
+        u32 fn[20] = {
+            0xd503245fU, /* bti c */
+            0xaa1e03e9U, /* mov x9, x30 (active ftrace_caller preamble!) */
+            0x94000000U, /* bl  ftrace_caller (preserves ABI args x0/x1? Wait: ftrace preserves x0..x7!) */
+            0xd503233fU, /* paciasp (must NOT abort scan!) */
+            0xaa0003f3U, /* mov x19, x0 */
+            0xaa0103f4U, /* mov x20, x1 */
+            0xf9406015U, /* ldr x21, [x0, #0xc0] */
+            0xf94086a8U, /* ldr x8, [x21, #0x108] */
+            0xf9400108U, /* ldr x8, [x8] */
+            0xaa0803eaU, /* mov x10, x8 (copy v_rt; original x8 still stored below!) */
+            0xf9001688U, /* str x8, [x20, #0x28] */
+            0xf94082a8U, /* ldr x8, [x21, #0x100] */
+            0xf9400508U, /* ldr x8, [x8, #8] */
+            0xf9001a88U, /* str x8, [x20, #0x30] */
+            0xd65f03c0U, /* ret */
+            0x00000000U
+        };
+        if (!kpm_scan_rt_sc_from_status64(fn, 0xc0U, &st, &ct) || st != 0x100U || ct != 0x108U) {
+            fprintf(stderr, "FAIL [status64 synth 6]: active ftrace entry + v_rt copy failed\n");
+            failures++;
+        }
+    }
+
+    if (failures == 0)
+        printf("PASS [status64-scanner]: fused ldp+stp, fake-ldp rejection, BL clobber, "
+               "fn-boundary, multi-load & active-ftrace entry verified!\n");
+    return failures ? 1 : 0;
+}
+
 int main(void)
 {
     int rc = 0;
     rc |= verify_four_kernels();
+    rc |= verify_status64_scanner_edge_cases();
     rc |= verify_lkm_inline_hook_engine();
     rc |= verify_614_layout_and_quirks_sim();
     rc |= verify_zerocopy_engine_sim();

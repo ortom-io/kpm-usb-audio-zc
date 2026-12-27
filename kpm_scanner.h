@@ -173,7 +173,118 @@ struct kpm_scan_inputs {
 /* AArch64 instruction field extractors */
 static inline bool a64_is_ret(u32 insn)
 {
-    return insn == 0xd65f03c0U;
+    return insn == 0xd65f03c0U || /* RET */
+           insn == 0xd65f0bffU || /* RETAA */
+           insn == 0xd65f0fffU;   /* RETAB */
+}
+
+static inline bool a64_is_call(u32 insn)
+{
+    return (insn & 0xfc000000U) == 0x94000000U || /* BL imm26 */
+           (insn & 0xfffffc1fU) == 0xd63f0000U;   /* BLR Xn */
+}
+
+static inline bool a64_is_fn_entry(u32 insn)
+{
+    return insn == 0xd503233fU || /* PACIASP */
+           insn == 0xd503237fU || /* PACIBSP */
+           insn == 0xd503245fU;   /* BTI c (never emitted at intra-fn jump tables) */
+}
+
+static inline u32 a64_reg_bit(u32 r)
+{
+    return (r < 31U) ? (1U << r) : 0U;
+}
+
+static inline bool a64_is_frame_callee_restore(bool preserve_sp_callee, u32 rn, u32 r)
+{
+    return preserve_sp_callee && (rn == 31U || rn == 29U) && r >= 19U && r <= 28U;
+}
+
+/*
+ * Returns bitmask of GPRs (x0..x30) overwritten by insn (excluding BL/BLR).
+ * When preserve_sp_callee is true, stack/frame restores of callee-saved x19..x28
+ * (mid-function early epilogues) are ignored so linear scanning keeps live
+ * callee-saved provenance across basic blocks after an early ret.
+ */
+static inline u32 a64_written_gpr_mask(u32 insn, bool preserve_sp_callee)
+{
+    /* Data Processing -- Immediate (op0 = 100x): ADR/ADRP/ADD/SUB/LOG/MOV/BFM/EXTR */
+    if ((insn & 0x1c000000U) == 0x10000000U)
+        return a64_reg_bit(insn & 31U);
+
+    /* Data Processing -- Register (op0 = x101): exclude CCMP/CCMN and RMIF/SETF */
+    if ((insn & 0x0e000000U) == 0x0a000000U) {
+        if ((insn & 0x1fe00000U) == 0x1a400000U)
+            return 0U;
+        if ((insn & 0x1fe00000U) == 0x1a000000U && (insn & 0x00000c00U) != 0U)
+            return 0U;
+        return a64_reg_bit(insn & 31U);
+    }
+
+    /* MRS Xt, sysreg */
+    if ((insn & 0xfff00000U) == 0xd5300000U)
+        return a64_reg_bit(insn & 31U);
+
+    /* Integer Load/Store Register Pair (LDP/LDNP/LDPSW + pre/post writeback) */
+    if ((insn & 0x3e000000U) == 0x28000000U) {
+        u32 mask = 0U;
+        u32 rn = (insn >> 5) & 31U;
+        if (insn & 0x00400000U) { /* L=1: load pair */
+            u32 r1 = insn & 31U;
+            u32 r2 = (insn >> 10) & 31U;
+            if (!a64_is_frame_callee_restore(preserve_sp_callee, rn, r1))
+                mask |= a64_reg_bit(r1);
+            if (!a64_is_frame_callee_restore(preserve_sp_callee, rn, r2))
+                mask |= a64_reg_bit(r2);
+        }
+        if (insn & 0x00800000U) /* pre/post-index writeback */
+            mask |= a64_reg_bit(rn);
+        return mask;
+    }
+
+    /* Integer Load/Store Single Register (uimm, unscaled, pre/post, reg-off, LSE) */
+    if ((insn & 0x3e000000U) == 0x38000000U) {
+        u32 mask = 0U;
+        u32 size = (insn >> 30) & 3U;
+        u32 opc  = (insn >> 22) & 3U;
+        u32 rn   = (insn >> 5) & 31U;
+        u32 rt   = insn & 31U;
+        bool is_uimm = (insn & 0x01000000U) != 0U;
+        bool is_lse  = !is_uimm && ((insn & 0x00200c00U) == 0x00200000U);
+        bool is_load = is_lse || (opc != 0U && !(size == 3U && opc == 2U));
+        if (is_load && !a64_is_frame_callee_restore(preserve_sp_callee, rn, rt))
+            mask |= a64_reg_bit(rt);
+        if (!is_uimm && !(insn & 0x00200000U) && ((insn >> 10) & 1U))
+            mask |= a64_reg_bit(rn);
+        return mask;
+    }
+
+    /* Load Register (literal): exclude PRFM literal (size == 3) */
+    if ((insn & 0x3f000000U) == 0x18000000U && ((insn >> 30) != 3U))
+        return a64_reg_bit(insn & 31U);
+
+    /* Load-Acquire / Store-Release / Load-Store Exclusive / CAS */
+    if ((insn & 0x3f000000U) == 0x08000000U) {
+        u32 mask = 0U;
+        if (insn & 0x00800000U) { /* b23=1: STLR (b22=0,b21=0), LDAR (b22=1,b21=0), CAS* (b21=1) */
+            if (insn & 0x00200000U)
+                mask |= a64_reg_bit((insn >> 16) & 31U); /* CAS/CASA/CASL/CASAL -> Rs */
+            else if (insn & 0x00400000U)
+                mask |= a64_reg_bit(insn & 31U);         /* LDAR/LDLAR -> Rt */
+        } else { /* b23=0: LDXR/LDAXR/LDXP/LDAXP (b22=1) or STXR/STLXR/STXP/CASP (b22=0) */
+            if (insn & 0x00400000U) {
+                mask |= a64_reg_bit(insn & 31U);
+                if (insn & 0x00200000U)
+                    mask |= a64_reg_bit((insn >> 10) & 31U);
+            } else {
+                mask |= a64_reg_bit((insn >> 16) & 31U);
+            }
+        }
+        return mask;
+    }
+
+    return 0U;
 }
 
 /* MOV (register): ORR Xd, XZR, Xm (64-bit 0xaa0003e0 or 32-bit 0x2a0003e0) or ADD Xd, Xn, #0 */
@@ -388,75 +499,196 @@ static void kpm_offsets_reset(struct kpm_offsets *o)
     o->urb_iso_frame_desc = 0xd8;
 }
 
+/*
+ * Match store of loaded appl_ptr (v_off==0 -> status64+0x28) or
+ * hw_ptr (v_off==8 -> status64+0x30) into struct snd_pcm_status64.
+ * Returns: 1 = control->appl_ptr, 2 = status->hw_ptr, 0 = no match.
+ */
+static u32 kpm_match_status64_store(const u32 *fn, int k, int limit,
+                                    u32 v_rt, u32 v_off, u32 out_mask)
+{
+    u32 v_mask = a64_reg_bit(v_rt);
+    for (int m = k + 1; m < k + 8 && m < limit; m++) {
+        u32 mi = fn[m];
+        u32 s_rt, s_rn, s_off, st1, st2, srn, md, mm;
+        s32 sloff;
+        if (a64_is_call(mi) || a64_is_ret(mi) || a64_is_fn_entry(mi) || mi == 0x00000000U)
+            break;
+        if (a64_is_str64_uimm(mi, &s_rt, &s_rn, &s_off) &&
+            (v_mask & a64_reg_bit(s_rt)) && (out_mask & a64_reg_bit(s_rn))) {
+            if (v_off == 0U && s_off == 0x28U)
+                return 1U;
+            if (v_off == 8U && s_off == 0x30U)
+                return 2U;
+        } else if (a64_is_stp64_off(mi, &st1, &st2, &srn, &sloff) &&
+                   sloff == 0x28 && (out_mask & a64_reg_bit(srn))) {
+            if (v_off == 0U && (v_mask & a64_reg_bit(st1)))
+                return 1U;
+            if (v_off == 8U && (v_mask & a64_reg_bit(st2)))
+                return 2U;
+        }
+        if (a64_is_mov_reg(mi, &md, &mm)) {
+            u32 dbit = a64_reg_bit(md);
+            out_mask = (out_mask & ~dbit) | ((out_mask & a64_reg_bit(mm)) ? dbit : 0U);
+            v_mask   = (v_mask   & ~dbit) | ((v_mask   & a64_reg_bit(mm)) ? dbit : 0U);
+            if (!v_mask)
+                break;
+            continue;
+        }
+        u32 w = a64_written_gpr_mask(mi, false);
+        out_mask &= ~w;
+        v_mask   &= ~w;
+        if (!v_mask)
+            break;
+    }
+    return 0U;
+}
+
 /* Helper: decode runtime->{status,control} from global snd_pcm_status64(x0=sub, x1=status) */
 static bool kpm_scan_rt_sc_from_status64(const u32 *fn, u32 sub_rt_off,
                                          u32 *out_status, u32 *out_control)
 {
-    u32 rt_mask = 0U;
-    u32 out_mask = (1U << 1); /* x1 = struct snd_pcm_status64 *status */
+    enum { TS_NONE = 0, TS_SUB, TS_OUT, TS_RT };
+    const int limit = 360;
+    u8 tag[32];
     u32 found_stat = KPM_OFF_INVALID;
     u32 found_ctrl = KPM_OFF_INVALID;
     u32 rt, rn, rd, rm, off;
+    bool seen_entry = false;
+    bool seen_ret = false;
 
-    for (int i = 0; i < 360; i++) {
+    for (int i = 0; i < 32; i++)
+        tag[i] = TS_NONE;
+    tag[0] = TS_SUB; /* x0 = struct snd_pcm_substream *substream */
+    tag[1] = TS_OUT; /* x1 = struct snd_pcm_status64 *status */
+
+    for (int i = 0; i < limit; i++) {
         u32 insn = fn[i];
         s32 loff;
         u32 r1, r2;
 
+        if (insn == 0x00000000U)
+            break;
+        if (a64_is_fn_entry(insn)) {
+            if (seen_entry && seen_ret)
+                break;
+            seen_entry = true;
+            continue;
+        }
+        if (a64_is_ret(insn)) {
+            seen_ret = true;
+            continue;
+        }
+        if (a64_is_call(insn)) {
+            /* Active ARM64 ftrace entry (mov x9, x30; bl ftrace_caller) preserves x0..x8. */
+            bool is_ftrace = (i > 0 && fn[i - 1] == 0xaa1e03e9U);
+            for (int r = is_ftrace ? 9 : 0; r < 19; r++)
+                tag[r] = TS_NONE;
+            continue;
+        }
         if (a64_is_mov_reg(insn, &rd, &rm)) {
-            if (rt_mask & (1U << rm))
-                rt_mask |= (1U << rd);
-            if (out_mask & (1U << rm))
-                out_mask |= (1U << rd);
+            tag[rd] = tag[rm];
             continue;
         }
         if (a64_is_ldr64_uimm(insn, &rt, &rn, &off)) {
-            if (off == sub_rt_off) {
-                rt_mask |= (1U << rt);
+            u8 base = tag[rn];
+            if (base == TS_SUB && off == sub_rt_off) {
+                tag[rt] = TS_RT;
                 continue;
             }
-            if ((rt_mask & (1U << rn)) && off >= 0xc0U && off <= 0x1c0U && (off & 7U) == 0U) {
+            if (!a64_is_frame_callee_restore(true, rn, rt))
+                tag[rt] = TS_NONE;
+            if (base == TS_RT && off >= 0xc0U && off <= 0x1c0U && (off & 7U) == 0U) {
                 /* Check 2-step chain: ldr xV, [xP, #0|#8] -> str/stp xV, [xOut, #0x28|#0x30] */
-                for (int k = i + 1; k < i + 8 && k < 360; k++) {
-                    u32 v_rt, v_rn, v_off;
-                    if (!a64_is_ldr64_uimm(fn[k], &v_rt, &v_rn, &v_off) || v_rn != rt)
-                        continue;
-                    if (v_off != 0U && v_off != 8U)
-                        continue;
-                    for (int m = k + 1; m < k + 6 && m < 360; m++) {
-                        u32 s_rt, s_rn, s_off, st1, st2, srn;
-                        s32 sloff;
-                        if (a64_is_str64_uimm(fn[m], &s_rt, &s_rn, &s_off) &&
-                            s_rt == v_rt && (out_mask & (1U << s_rn))) {
-                            if (v_off == 0U && s_off == 0x28U)
+                u32 out_mask = 0U;
+                for (int r = 0; r < 31; r++)
+                    if (tag[r] == TS_OUT)
+                        out_mask |= (1U << r);
+                for (int k = i + 1; k < i + 16 && k < limit; k++) {
+                    u32 ki = fn[k];
+                    u32 v_rt, v_rn, v_off, kd, km;
+                    if (a64_is_call(ki) || a64_is_ret(ki) || a64_is_fn_entry(ki) || ki == 0x00000000U)
+                        break;
+                    if (a64_is_ldr64_uimm(ki, &v_rt, &v_rn, &v_off) && v_rn == rt) {
+                        if (v_off == 0U || v_off == 8U) {
+                            u32 kind = kpm_match_status64_store(fn, k, limit, v_rt, v_off, out_mask);
+                            if (kind == 1U)
                                 found_ctrl = off;
-                            else if (v_off == 8U && s_off == 0x30U)
+                            else if (kind == 2U)
                                 found_stat = off;
-                        } else if (a64_is_stp64_off(fn[m], &st1, &st2, &srn, &sloff) &&
-                                   sloff == 0x28 && (out_mask & (1U << srn))) {
-                            if (v_off == 0U && st1 == v_rt)
-                                found_ctrl = off;
-                            else if (v_off == 8U && st2 == v_rt)
-                                found_stat = off;
+                            if (kind != 0U)
+                                break;
                         }
+                        if (v_rt == rt)
+                            break;
+                        out_mask &= ~a64_reg_bit(v_rt);
+                        continue;
                     }
-                    break;
+                    if (a64_is_mov_reg(ki, &kd, &km)) {
+                        u32 dbit = a64_reg_bit(kd);
+                        out_mask = (out_mask & ~dbit) | ((out_mask & a64_reg_bit(km)) ? dbit : 0U);
+                        if (kd == rt)
+                            break;
+                        continue;
+                    }
+                    u32 w = a64_written_gpr_mask(ki, false);
+                    out_mask &= ~w;
+                    if (w & a64_reg_bit(rt))
+                        break;
                 }
             }
-        } else if (a64_is_ldp64_off(insn, &r1, &r2, &rn, &loff) &&
-                   (rt_mask & (1U << rn)) && loff >= 0xc0 && loff <= 0x1c0) {
-            /* Fused ldp xStat, xCtrl, [xRt, #off] */
-            bool ok_s = false, ok_c = false;
-            for (int k = i + 1; k < i + 12 && k < 360; k++) {
-                u32 v_rt, v_rn, v_off;
-                if (a64_is_ldr64_uimm(fn[k], &v_rt, &v_rn, &v_off)) {
-                    if (v_rn == r1 && v_off == 8U) ok_s = true;
-                    if (v_rn == r2 && v_off == 0U) ok_c = true;
+        } else if (a64_is_ldp64_off(insn, &r1, &r2, &rn, &loff)) {
+            u8 base = tag[rn];
+            if (!a64_is_frame_callee_restore(true, rn, r1))
+                tag[r1] = TS_NONE;
+            if (!a64_is_frame_callee_restore(true, rn, r2))
+                tag[r2] = TS_NONE;
+            if (base == TS_RT && loff >= 0xc0 && loff <= 0x1c0 && (loff & 7) == 0) {
+                /* Fused ldp xStat, xCtrl, [xRt, #off]: require exact UAPI stores to +0x30 / +0x28 */
+                u32 out_mask = 0U;
+                for (int r = 0; r < 31; r++)
+                    if (tag[r] == TS_OUT)
+                        out_mask |= (1U << r);
+                bool alive1 = true, alive2 = true;
+                bool ok_s = false, ok_c = false;
+                for (int k = i + 1; k < i + 16 && k < limit && (alive1 || alive2); k++) {
+                    u32 ki = fn[k];
+                    u32 v_rt, v_rn, v_off, kd, km;
+                    if (a64_is_call(ki) || a64_is_ret(ki) || a64_is_fn_entry(ki) || ki == 0x00000000U)
+                        break;
+                    if (a64_is_ldr64_uimm(ki, &v_rt, &v_rn, &v_off)) {
+                        if (alive1 && v_rn == r1 && v_off == 8U &&
+                            kpm_match_status64_store(fn, k, limit, v_rt, 8U, out_mask) == 2U)
+                            ok_s = true;
+                        if (alive2 && v_rn == r2 && v_off == 0U &&
+                            kpm_match_status64_store(fn, k, limit, v_rt, 0U, out_mask) == 1U)
+                            ok_c = true;
+                        if (ok_s && ok_c)
+                            break;
+                    }
+                    if (a64_is_mov_reg(ki, &kd, &km)) {
+                        u32 dbit = a64_reg_bit(kd);
+                        out_mask = (out_mask & ~dbit) | ((out_mask & a64_reg_bit(km)) ? dbit : 0U);
+                        if (kd == r1) alive1 = false;
+                        if (kd == r2) alive2 = false;
+                        continue;
+                    }
+                    u32 w = a64_written_gpr_mask(ki, false);
+                    out_mask &= ~w;
+                    if (w & a64_reg_bit(r1)) alive1 = false;
+                    if (w & a64_reg_bit(r2)) alive2 = false;
+                }
+                if (ok_s && ok_c) {
+                    found_stat = (u32)loff;
+                    found_ctrl = (u32)loff + 8U;
                 }
             }
-            if (ok_s && ok_c) {
-                found_stat = (u32)loff;
-                found_ctrl = (u32)loff + 8U;
+        } else {
+            u32 w = a64_written_gpr_mask(insn, true);
+            while (w) {
+                u32 r = (u32)__builtin_ctz(w);
+                tag[r] = TS_NONE;
+                w &= w - 1U;
             }
         }
 
@@ -470,36 +702,101 @@ static bool kpm_scan_rt_sc_from_status64(const u32 *fn, u32 sub_rt_off,
     return false;
 }
 
-/* Helper: decode runtime->{status,control} from snd_pcm_sync_ptr (or inlined in common_ioctl) */
-static bool kpm_scan_rt_sc_from_sync_ptr(const u32 *fn, int max_insns, u32 sub_rt_off,
+/* Helper: decode runtime->{status,control} from snd_pcm_sync_ptr (x0=sub) or common_ioctl (x1=sub) */
+static bool kpm_scan_rt_sc_from_sync_ptr(const u32 *fn, int max_insns,
+                                         u32 sub_arg_reg, u32 sub_rt_off,
                                          u32 *out_status, u32 *out_control)
 {
-    u32 rt_reg_mask = 0U;
+    enum { TS_NONE = 0, TS_SUB, TS_RT };
+    u8 tag[32];
     u32 rt, rn, rd, rm, off;
+    bool seen_entry = false;
+    bool seen_ret = false;
+
+    for (int i = 0; i < 32; i++)
+        tag[i] = TS_NONE;
+    if (sub_arg_reg < 31U)
+        tag[sub_arg_reg] = TS_SUB;
 
     for (int i = 0; i < max_insns; i++) {
         u32 insn = fn[i];
         s32 loff;
         u32 r1, r2;
-        if (a64_is_ldr64_uimm(insn, &rt, &rn, &off) && off == sub_rt_off) {
-            rt_reg_mask |= (1U << rt);
+
+        if (insn == 0x00000000U)
+            break;
+        if (a64_is_fn_entry(insn)) {
+            if (seen_entry && seen_ret)
+                break;
+            seen_entry = true;
             continue;
         }
-        if (a64_is_mov_reg(insn, &rd, &rm) && (rt_reg_mask & (1U << rm))) {
-            rt_reg_mask |= (1U << rd);
+        if (a64_is_ret(insn)) {
+            seen_ret = true;
             continue;
         }
-        if (a64_is_ldp64_off(insn, &r1, &r2, &rn, &loff) &&
-            (rt_reg_mask & (1U << rn)) && loff >= 0xc0 && loff <= 0x1c0) {
-            for (int k = i + 1; k < i + 200 && k < max_insns + 64; k++) {
-                u32 st_rt, st_rn, st_off;
-                if (a64_is_ldr64_uimm(fn[k], &st_rt, &st_rn, &st_off) &&
-                    st_rn == r1 && st_off == 0x10U) {
-                    *out_status = (u32)loff;
-                    *out_control = (u32)loff + 8U;
-                    return true;
+        if (a64_is_call(insn)) {
+            /* Active ARM64 ftrace entry (mov x9, x30; bl ftrace_caller) preserves x0..x8. */
+            bool is_ftrace = (i > 0 && fn[i - 1] == 0xaa1e03e9U);
+            for (int r = is_ftrace ? 9 : 0; r < 19; r++)
+                tag[r] = TS_NONE;
+            continue;
+        }
+        if (a64_is_mov_reg(insn, &rd, &rm)) {
+            tag[rd] = tag[rm];
+            continue;
+        }
+        if (a64_is_ldr64_uimm(insn, &rt, &rn, &off)) {
+            u8 base = tag[rn];
+            if (base == TS_SUB && off == sub_rt_off) {
+                tag[rt] = TS_RT;
+                continue;
+            }
+            if (!a64_is_frame_callee_restore(true, rn, rt))
+                tag[rt] = TS_NONE;
+            continue;
+        }
+        if (a64_is_ldp64_off(insn, &r1, &r2, &rn, &loff)) {
+            u8 base = tag[rn];
+            if (!a64_is_frame_callee_restore(true, rn, r1))
+                tag[r1] = TS_NONE;
+            if (!a64_is_frame_callee_restore(true, rn, r2))
+                tag[r2] = TS_NONE;
+            if (base == TS_RT && loff >= 0xc0 && loff <= 0x1c0 && (loff & 7) == 0) {
+                bool inner_ret = seen_ret;
+                for (int k = i + 1; k < i + 200 && k < max_insns; k++) {
+                    u32 ki = fn[k];
+                    u32 st_rt, st_rn, st_off;
+                    if (ki == 0x00000000U)
+                        break;
+                    if (a64_is_fn_entry(ki) && seen_entry && inner_ret)
+                        break;
+                    if (a64_is_ret(ki)) {
+                        inner_ret = true;
+                        continue;
+                    }
+                    if (a64_is_call(ki)) {
+                        if (r1 < 19U)
+                            break;
+                        continue;
+                    }
+                    if (a64_is_ldr64_uimm(ki, &st_rt, &st_rn, &st_off) &&
+                        st_rn == r1 && st_off == 0x10U) {
+                        *out_status = (u32)loff;
+                        *out_control = (u32)loff + 8U;
+                        return true;
+                    }
+                    if (a64_written_gpr_mask(ki, true) & a64_reg_bit(r1))
+                        break;
                 }
             }
+            continue;
+        }
+        u32 w = a64_written_gpr_mask(insn, true);
+        while (w) {
+            u32 r = (u32)__builtin_ctz(w);
+            tag[r] = TS_NONE;
+            w &= w - 1U;
         }
     }
     return false;
@@ -788,7 +1085,7 @@ static bool kpm_scan_pcm_core(const struct kpm_scan_inputs *in, struct kpm_offse
     bool got_status64 = in->snd_pcm_status64 &&
         kpm_scan_rt_sc_from_status64(in->snd_pcm_status64, o->substream_runtime, &sc_st, &sc_ct);
     bool got_sync_ptr = in->snd_pcm_sync_ptr &&
-        kpm_scan_rt_sc_from_sync_ptr(in->snd_pcm_sync_ptr, 460, o->substream_runtime, &sp_st, &sp_ct);
+        kpm_scan_rt_sc_from_sync_ptr(in->snd_pcm_sync_ptr, 460, 0U, o->substream_runtime, &sp_st, &sp_ct);
 
     if (got_status64 && got_sync_ptr && (sc_st != sp_st || sc_ct != sp_ct)) {
         *err_step = 107;
@@ -800,7 +1097,7 @@ static bool kpm_scan_pcm_core(const struct kpm_scan_inputs *in, struct kpm_offse
     } else if (got_sync_ptr) {
         o->rt_status = sp_st;
         o->rt_control = sp_ct;
-    } else if (kpm_scan_rt_sc_from_sync_ptr(in->snd_pcm_common_ioctl, 1600,
+    } else if (kpm_scan_rt_sc_from_sync_ptr(in->snd_pcm_common_ioctl, 1600, 1U,
                                             o->substream_runtime, &sp_st, &sp_ct)) {
         o->rt_status = sp_st;
         o->rt_control = sp_ct;
