@@ -280,6 +280,7 @@ make test
 
 ```text
 kpm-usb-audio-zc/
+├── assets/                # Adaptive Dark/Light vector architecture & telemetry SVGs
 ├── kpm_usb_audio.c        # EL1 hooks, Zero-Copy TRB engine, telescoping SYNC & ctl0 interface
 ├── kpm_scanner.h          # Self-verifying live AArch64 machine-code offset decoder (5.10..6.18+)
 ├── kpm_usb_audio_uapi.h   # Shared fixed-width EL0/EL1 ioctl & mmap ABI header
